@@ -37,7 +37,7 @@ The home page (`#/`) lists every lead, soonest open follow-up first, with overdu
 
 - Flats within 25 m of each other share one pin, a pill with a coloured dot per flat.
 - "Colour by" switches the dots between status, price, carpet area, full build area, BHK, rate per sq ft and carpet as a % of full build. A legend follows the choice.
-- Hovering a pin opens a card for the whole building: each flat's facts, next follow-up, photos, playable videos and notes. The card stays open while the mouse is on it.
+- Hovering a pin opens a card for the whole building: each flat's facts, next follow-up, photos, videos and notes. The card stays open while the mouse is on it.
 - A counter shows how many leads have no pin yet.
 
 ### Flat page
@@ -48,11 +48,25 @@ The home page (`#/`) lists every lead, soonest open follow-up first, with overdu
 - A status menu (New, Visited, Shortlisted, Rejected). Each change is logged on the timeline.
 - A mini map. Click it to set the pin, or to move it after a confirm.
 - A gallery of the flat's photos and videos, plus an "Open folder" button that opens the folder in Finder so you can drag files in.
+- Click a photo or video, here or in a map card, to open it in a full-window viewer. The arrow keys or the on-screen arrows step through that flat's gallery, and Esc closes it. Cmd-click still opens the file in a new tab.
 
 ### Adding and editing leads
 
 - Paste a Google Maps link or a "lat, lng" pair and the pin fills in. Full links, `?q=` links, right-click "copy coordinates" and `maps.app.goo.gl` short links all work. The server follows short links to read the coordinates.
+- Source link holds the listing, chat or page a lead came from. On the flat page, Source turns into a link to it.
 - Society, area and source suggest values you've already typed. These fields name the photo folders, so a typo would otherwise start a new folder branch.
+
+### Importing a listing
+
+"Import listing" fills the add dialog from a listing page. Only housing.com is supported so far.
+
+1. Paste the listing link, or the housing.com app's share link, and click "Open listing". It opens in a new tab.
+2. On that tab, click the "Send to Flat tracker" bookmark. Drag it from the import dialog to your bookmarks bar the first time, and again after an update that changes the import.
+3. A new tab of this app opens with society, area, BHK, price, carpet, full build, floor, contact, the pin, a Google Maps link built from the pin, and the listing as the source link. Name stays blank because listings don't give the unit. Review and Save.
+
+Save also downloads the listing's photos into the flat's folder. That's only the photos the page itself carries, usually the first few, not the whole gallery. A photo that fails to download is skipped and the lead still saves.
+
+The bookmark exists because housing.com blocks requests from our server, so the page has to be read in your browser. It holds one reader per site. Adding a site means a new reader in `listingBookmark` (index.html) and its image host in `LISTING_PHOTO_HOSTS` (app.py).
 
 ### Notes and follow-ups
 
@@ -74,7 +88,7 @@ On Linux the sync is off and everything else works.
 
 Each flat gets a folder at `~/FlatHunt/photos/<source>/<price band>/<area>/<society>/<flat> #<id>/`, so Finder alone can browse leads by price band. Edit any of those fields and the app moves the folder and prunes the empty ones left behind. Price bands match the map colours.
 
-JPG, PNG, WebP and GIF show as photos. MP4, MOV, M4V and WebM play inline. HEIC doesn't show, because Firefox can't render it.
+JPG, PNG, WebP and GIF show as photos. MP4, MOV, M4V and WebM play in the viewer. HEIC doesn't show, because Firefox can't render it.
 
 ### Data
 
@@ -101,6 +115,7 @@ uv run test_folders.py       # folder layout, migration, moves on edit
 uv run test_follow_ups.py    # timeline, follow-up migration, sort order
 uv run test_reminders.py     # Reminders sync with osascript faked
 uv run test_reminders.py --live   # drives the real Reminders app in a throwaway list, then deletes it
+uv run test_import.py        # listing photo import with the network faked
 ```
 
 ## Files
