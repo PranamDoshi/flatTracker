@@ -109,7 +109,7 @@
   <a href="#/map">Map</a>
   <span class="spacer"></span>
   <span>Show</span><span id="filter-slot"></span>
-  <button id="import">Import from housing.com</button>
+  <button id="import">Import listing</button>
   <button id="add">+ Add lead</button>
 </header>
 <main id="view"></main>
@@ -125,6 +125,7 @@
     <label for="f-build">Full build (sq ft)</label><input id="f-build" name="full_build_sqft" type="number" step="1" min="0">
     <label for="f-floor">Floor</label><input id="f-floor" name="floor" placeholder="7 of 12">
     <label for="f-source">Source</label><input id="f-source" name="source" list="list-source">
+    <label for="f-source-url">Source link</label><input id="f-source-url" name="source_url" type="url" placeholder="The listing, chat or page this lead came from">
     <label for="f-contact">Contact</label><input id="f-contact" name="contact">
     <label for="f-maps">Maps link</label><input id="f-maps" name="maps_link" placeholder="Paste a Google Maps link or lat, lng">
     <span></span><span id="pin-msg" class="hint"></span>
@@ -136,13 +137,14 @@
   <datalist id="list-society"></datalist><datalist id="list-area"></datalist><datalist id="list-source"></datalist>
 </dialog>
 
-<!-- housing.com blocks our server, so the listing opens in the browser and a bookmark there sends its details back -->
+<!-- Listing sites block our server (housing.com does), so the listing opens in the browser and a bookmark there sends its details back -->
 <dialog id="importer">
   <form id="import-form" method="dialog">
-    <p>Paste a housing.com listing link. The app's share link works too. It opens in a new tab.
+    <p>Paste a listing link. Only housing.com is supported so far, and its app's share link works too. It opens in a new tab.
       There, click the <a id="bookmark" title="Drag me to your bookmarks bar">Send to Flat tracker</a> bookmark.
       A new tab of this app opens with the details filled in, ready for you to review and save.</p>
-    <p class="hint">First time only: drag that link to your bookmarks bar. Cmd+Shift+B shows the bar in Firefox.</p>
+    <p class="hint">Drag that link to your bookmarks bar once, and again after an app update changes the import.
+      Cmd+Shift+B shows the bar in Firefox.</p>
     <input name="link" type="url" required autofocus placeholder="https://housing.com/... or https://dzfki.app.link/...">
     <div><button>Open listing</button> <button value="cancel" formnovalidate>Cancel</button></div>
   </form>
@@ -477,7 +479,9 @@ async function renderMap() {
 async function renderFlat(id) {
   const f = await api(`/api/flats/${id}`);
   const hasPin = f.lat != null;
-  const mapsHref = /^https?:\/\//.test(f.maps_link ?? '') ? f.maps_link : null;  // never render javascript: links
+  const httpHref = (url) => (/^https?:\/\//.test(url ?? '') ? url : null);  // never render javascript: links
+  const mapsHref = httpHref(f.maps_link);
+  const sourceHref = httpHref(f.source_url);
   const photos = f.photos.map(mediaTile).join('');
   const statusMenu = menu('flat-status', STATUSES.map((s) => [s, s]), f.status, async (status) => {
     await api(`/api/flats/${id}`, 'PATCH', {status});
@@ -492,7 +496,7 @@ async function renderFlat(id) {
       ${fact('BHK', f.bhk)}${fact('Price', fmtPrice(f.price_lakh))}
       ${fact('Carpet', f.carpet_sqft && f.carpet_sqft + ' sq ft')}${fact('Full build', f.full_build_sqft && f.full_build_sqft + ' sq ft')}
       ${fact('Carpet % of full build', fmtPct(carpetPct(f)))}${fact('Rate (full build)', fmtRate(ratePerSqft(f)))}
-      ${fact('Floor', f.floor)}${fact('Source', f.source)}${fact('Contact', f.contact)}
+      ${fact('Floor', f.floor)}${sourceHref ? `<dt>Source</dt><dd><a href="${esc(sourceHref)}" target="_blank" rel="noopener">${esc(f.source || sourceHref)}</a></dd>` : fact('Source', f.source)}${fact('Contact', f.contact)}
       ${fact('Next follow-up', followUp(f))}${fact('Last update', f.last_update.replace('T', ' '))}
       ${mapsHref ? `<dt>Maps</dt><dd><a href="${esc(mapsHref)}" target="_blank" rel="noopener">Open in Google Maps</a></dd>` : ''}
     </dl>
@@ -573,56 +577,68 @@ async function lookupPin() {
 }
 
 /**
- * The "Send to Flat tracker" bookmark. It runs inside a housing.com listing tab, not in this app, so it can't
- * use anything from this page: the app's origin comes in as `app`. It reads only fields our schema has, from
- * the listing's schema.org data and its labelled fact rows, then opens the app at #/import/<json>.
+ * The "Send to Flat tracker" bookmark. It runs inside a listing's tab, not in this app, so it can't use anything
+ * from this page: the app's origin comes in as `app`. One reader per site, picked by the page's hostname. A reader
+ * returns only fields our schema has, plus photo_urls, or null when the page isn't a listing. The app then opens
+ * at #/import/<json>. To add a site: add its reader here and its photo host to LISTING_PHOTO_HOSTS in app.py.
  */
-function housingBookmark(app) {
-  const ld = [...document.querySelectorAll('script[type="application/ld+json"]')]
-    .map((s) => { try { return JSON.parse(s.textContent); } catch { return {}; } })
-    .find((d) => d.offers && d.geo);
-  if (!ld) return alert('No listing found here. Open a housing.com flat page, then click this bookmark.');
-  /* Fact rows come in two shapes: <th>label</th><td>value</td> in the overview table,
-     and <div>value</div><div>label</div> in the strip under the photos. */
-  const fact = (...labels) => {
-    for (const label of labels) {
-      const el = [...document.querySelectorAll('th, div')].find((e) => !e.children.length && e.textContent.trim() === label);
-      const value = (el?.tagName === 'TH' ? el.nextElementSibling : el?.previousElementSibling)?.textContent.trim();
-      if (value) return value;
-    }
-    return null;
+function listingBookmark(app) {
+  const readers = {
+    /* housing.com: schema.org data for most fields, the labelled fact rows for areas and floor. */
+    'housing.com': () => {
+      const ld = [...document.querySelectorAll('script[type="application/ld+json"]')]
+        .map((s) => { try { return JSON.parse(s.textContent); } catch { return {}; } })
+        .find((d) => d.offers && d.geo);
+      if (!ld) return null;
+      /* Fact rows come in two shapes: <th>label</th><td>value</td> in the overview table,
+         and <div>value</div><div>label</div> in the strip under the photos. */
+      const fact = (...labels) => {
+        for (const label of labels) {
+          const el = [...document.querySelectorAll('th, div')].find((e) => !e.children.length && e.textContent.trim() === label);
+          const value = (el?.tagName === 'TH' ? el.nextElementSibling : el?.previousElementSibling)?.textContent.trim();
+          if (value) return value;
+        }
+        return null;
+      };
+      const sqft = (v) => (/sq\.?\s*ft/i.test(v ?? '') ? parseInt(v.replace(/,/g, ''), 10) : null);  /* another unit stays blank, not wrong */
+      const society = typeof ld.address === 'string' ? ld.address.split(',')[0].trim() : null;
+      /* Photos: the structured-data ones plus page images captioned with the society name (other flats' photos aren't).
+         One per image id, at the CDN's "original" size. */
+      const photos = new Map();
+      const captioned = [...document.images].filter((i) => society && i.alt.toLowerCase().startsWith(society.toLowerCase()));
+      for (const url of [...(ld.image ?? []), ...captioned.map((i) => i.currentSrc)]) {
+        const m = /^(https:\/\/[^/]+\.housingcdn\.com\/[^/]+\/([0-9a-f]{32})\/v0\/)[^/]+\/([^/?]+?)(\.\w+)?(\?.*)?$/.exec(url);
+        if (m && !photos.has(m[2])) photos.set(m[2], `${m[1]}original/${m[3]}.jpg`);
+      }
+      return {
+        society,
+        area: ld.containedInPlace?.name ?? null,
+        bhk: parseFloat(/([\d.]+)\s*BHK/i.exec(document.title)?.[1]) || null,
+        price_lakh: Number(ld.offers.price) / 1e5 || null,
+        carpet_sqft: sqft(fact('Carpet Area')),
+        full_build_sqft: sqft(fact('Super Built Up Area', 'Built Up Area')),
+        floor: fact('Floor'),
+        source: 'Housing.com',
+        source_url: ld.url || location.origin + location.pathname,  /* the canonical link, without share-link tracking */
+        contact: [ld.offers.seller].flat()[0]?.name ?? null,
+        lat: ld.geo.latitude,
+        lng: ld.geo.longitude,
+        photo_urls: [...photos.values()],
+      };
+    },
   };
-  const sqft = (v) => (/sq\.?\s*ft/i.test(v ?? '') ? parseInt(v.replace(/,/g, ''), 10) : null);  /* another unit stays blank, not wrong */
-  const society = typeof ld.address === 'string' ? ld.address.split(',')[0].trim() : null;
-  /* Photos: the structured-data ones plus page images captioned with the society name (other flats' photos aren't).
-     One per image id, at the CDN's "original" size. */
-  const photos = new Map();
-  const captioned = [...document.images].filter((i) => society && i.alt.toLowerCase().startsWith(society.toLowerCase()));
-  for (const url of [...(ld.image ?? []), ...captioned.map((i) => i.currentSrc)]) {
-    const m = /^(https:\/\/[^/]+\.housingcdn\.com\/[^/]+\/([0-9a-f]{32})\/v0\/)[^/]+\/([^/?]+?)(\.\w+)?(\?.*)?$/.exec(url);
-    if (m && !photos.has(m[2])) photos.set(m[2], `${m[1]}original/${m[3]}.jpg`);
-  }
-  const listing = {
-    society,
-    area: ld.containedInPlace?.name ?? null,
-    bhk: parseFloat(/([\d.]+)\s*BHK/i.exec(document.title)?.[1]) || null,
-    price_lakh: Number(ld.offers.price) / 1e5 || null,
-    carpet_sqft: sqft(fact('Carpet Area')),
-    full_build_sqft: sqft(fact('Super Built Up Area', 'Built Up Area')),
-    floor: fact('Floor'),
-    source: 'Housing.com',
-    contact: [ld.offers.seller].flat()[0]?.name ?? null,
-    lat: ld.geo.latitude,
-    lng: ld.geo.longitude,
-    photo_urls: [...photos.values()],
-  };
+  const site = Object.keys(readers).find((h) => location.hostname === h || location.hostname.endsWith(`.${h}`));
+  const listing = site && readers[site]();
+  if (!listing) return alert(`No listing found here. Open a flat page on ${Object.keys(readers).join(' or ')}, then click this bookmark.`);
   window.open(`${app}/#/import/${encodeURIComponent(JSON.stringify(listing))}`);
 }
 
-/** #/import/<json> comes from the housing.com bookmark: show the table with the add dialog open and prefilled. */
+/** #/import/<json> comes from the listing bookmark: show the table with the add dialog open and prefilled. */
 async function importListing() {
   const listing = JSON.parse(decodeURIComponent(location.hash.slice('#/import/'.length)));
   history.replaceState(null, '', '#/');  // so a reload or Back doesn't import it again
+  // Listing pages carry coordinates but no Maps link, so build one. The Maps link field already reads ?q=lat,lng.
+  if (listing.lat != null && !listing.maps_link) listing.maps_link = `https://www.google.com/maps?q=${listing.lat},${listing.lng}`;
   await renderTable();
   await openEditor({status: 'New', ...listing});
 }
@@ -663,7 +679,7 @@ importForm.addEventListener('submit', (e) => {
   window.open(importForm.elements.link.value.trim(), '_blank', 'noopener');
 });
 // A javascript: link is a bookmarklet once dragged to the bookmarks bar. Encoded, so the source's newlines survive.
-document.getElementById('bookmark').href = 'javascript:' + encodeURIComponent(`(${housingBookmark})(${JSON.stringify(location.origin)})`);
+document.getElementById('bookmark').href = 'javascript:' + encodeURIComponent(`(${listingBookmark})(${JSON.stringify(location.origin)})`);
 window.addEventListener('hashchange', render);
 window.addEventListener('unhandledrejection', (e) => alert(e.reason?.message ?? e.reason));
 render();

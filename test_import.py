@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["fastapi>=0.115", "uvicorn>=0.30"]
 # ///
-"""Self-check for the listing photo import: CDN photos save in listing order, anything else is skipped.
+"""Self-check for listing imports: the source link saves, and CDN photos save in listing order while anything else is skipped.
 
 Run: uv run test_import.py
 """
@@ -37,7 +37,9 @@ def main() -> None:
         app.DB_PATH = Path(tmp) / "flats.db"
         app.PHOTOS_DIR = Path(tmp) / "photos"
         app.init()
-        flat = app.create_flat(app.FlatCreate(name="Shivanand 4th floor"))
+        listing = "https://housing.com/buy-1062-sqft-2-bhk-apartment-in-satellite-for-rs-5800000-rid-20496600"
+        flat = app.create_flat(app.FlatCreate(name="Shivanand 4th floor", source_url=listing))
+        assert app.get_flat(flat["id"])["source_url"] == listing
         urls = [
             f"{CDN}/hall.jpg",
             "https://example.com/hall.jpg",  # not the CDN

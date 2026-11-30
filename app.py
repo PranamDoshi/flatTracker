@@ -48,9 +48,10 @@ PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}  # what Firefox renders;
 VIDEO_EXTS = {".mp4", ".m4v", ".webm", ".mov"}  # played in the UI's viewer; keep in sync with VIDEO_RE in index.html
 # Short links carry no coordinates, so these are the only hosts we fetch to expand.
 SHORT_LINK_HOSTS = {"maps.app.goo.gl", "goo.gl"}
-# Listing photos come from housing.com's image CDN, the only host the photo import fetches from.
-# (housing.com itself answers our server with a bot block, which is why the import runs in the browser.)
-PHOTO_CDN = ".housingcdn.com"
+# Image hosts of the listing sites the import bookmark reads (index.html's listingBookmark), and the only hosts
+# the photo import fetches from. Add a site's image host here when adding its reader. The listing sites themselves
+# answer our server with bot blocks (housing.com does), which is why the import reads pages in the browser.
+LISTING_PHOTO_HOSTS = (".housingcdn.com",)
 # (upper bound in lakhs, exclusive; folder name). Keep in sync with the price bins in
 # index.html so photo folders match the map colours. Edit freely: the next start moves folders.
 PRICE_BANDS = ((50, "Under 50 L"), (55, "50-55 L"), (60, "55-60 L"), (65, "60-65 L"), (float("inf"), "65+ L"))
@@ -75,6 +76,7 @@ CREATE TABLE IF NOT EXISTS flats (
     full_build_sqft INTEGER,
     floor TEXT,
     source TEXT,
+    source_url TEXT,
     contact TEXT,
     maps_link TEXT,
     lat REAL,
@@ -97,7 +99,7 @@ CREATE TABLE IF NOT EXISTS notes (
 """
 # Columns added after the first version; init() adds them to databases created before them.
 ADDED_COLUMNS = {
-    "flats": {"society": "TEXT", "photo_dir": "TEXT", "full_build_sqft": "INTEGER"},
+    "flats": {"society": "TEXT", "photo_dir": "TEXT", "full_build_sqft": "INTEGER", "source_url": "TEXT"},
     "notes": {
         "due": "TEXT",
         "state": "TEXT CHECK (state IN ('open', 'done', 'cancelled'))",
@@ -121,6 +123,7 @@ class FlatPatch(BaseModel):
     full_build_sqft: int | None = None  # super built-up; the market rate per sq ft is quoted on this
     floor: str | None = None  # free text such as "7 of 12"
     source: str | None = None
+    source_url: str | None = None  # the listing, chat or page the lead came from; the UI links it only if http(s)
     contact: str | None = None
     maps_link: str | None = None
     lat: float | None = Field(None, ge=-90, le=90)
@@ -144,7 +147,7 @@ class NoteIn(BaseModel):
 
 
 class PhotoImport(BaseModel):
-    """Photo URLs the housing.com bookmark found on a listing, to download into the new flat's folder."""
+    """Photo URLs the import bookmark found on a listing, to download into the new flat's folder."""
 
     urls: list[str] = Field(max_length=60)
 
@@ -420,8 +423,8 @@ def resolve_maps_link(text: str) -> tuple[float, float] | None:
 def download_photo(url: str, target: Path) -> bool:
     """Save one listing photo at target plus the extension its type implies. False if skipped or failed."""
     parts = urlparse(url)
-    # The URLs come from a web page, so fetch only from the photo CDN, never an arbitrary host.
-    if parts.scheme != "https" or not (parts.hostname or "").endswith(PHOTO_CDN):
+    # The URLs come from a web page, so fetch only from known listing image hosts, never an arbitrary one.
+    if parts.scheme != "https" or not (parts.hostname or "").endswith(LISTING_PHOTO_HOSTS):
         return False
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})

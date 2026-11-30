@@ -53,19 +53,20 @@ The home page (`#/`) lists every lead, soonest open follow-up first, with overdu
 ### Adding and editing leads
 
 - Paste a Google Maps link or a "lat, lng" pair and the pin fills in. Full links, `?q=` links, right-click "copy coordinates" and `maps.app.goo.gl` short links all work. The server follows short links to read the coordinates.
+- Source link holds the listing, chat or page a lead came from. On the flat page, Source turns into a link to it.
 - Society, area and source suggest values you've already typed. These fields name the photo folders, so a typo would otherwise start a new folder branch.
 
-### Importing from housing.com
+### Importing a listing
 
-"Import from housing.com" fills the add dialog from a listing.
+"Import listing" fills the add dialog from a listing page. Only housing.com is supported so far.
 
 1. Paste the listing link, or the housing.com app's share link, and click "Open listing". It opens in a new tab.
-2. On that tab, click the "Send to Flat tracker" bookmark. Drag it from the import dialog to your bookmarks bar the first time.
-3. A new tab of this app opens with society, area, BHK, price, carpet, full build, floor, contact and the pin filled in. Name stays blank because listings don't give the unit. Review and Save.
+2. On that tab, click the "Send to Flat tracker" bookmark. Drag it from the import dialog to your bookmarks bar the first time, and again after an update that changes the import.
+3. A new tab of this app opens with society, area, BHK, price, carpet, full build, floor, contact, the pin, a Google Maps link built from the pin, and the listing as the source link. Name stays blank because listings don't give the unit. Review and Save.
 
 Save also downloads the listing's photos into the flat's folder. That's only the photos the page itself carries, usually the first few, not the whole gallery. A photo that fails to download is skipped and the lead still saves.
 
-The bookmark exists because housing.com blocks requests from our server, so the page has to be read in your browser.
+The bookmark exists because housing.com blocks requests from our server, so the page has to be read in your browser. It holds one reader per site. Adding a site means a new reader in `listingBookmark` (index.html) and its image host in `LISTING_PHOTO_HOSTS` (app.py).
 
 ### Notes and follow-ups
 
