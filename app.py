@@ -452,7 +452,9 @@ def file_error(request, exc: OSError):
 @app.get("/")
 def index():
     """Serve the single-page UI."""
-    return FileResponse(HERE / "index.html")
+    # no-cache: the browser re-checks on every load, so an update (or another checkout on this port) shows at once.
+    # Without it Firefox may reuse a stale copy, which would also hide an updated import bookmark.
+    return FileResponse(HERE / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/flats")
