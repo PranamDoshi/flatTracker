@@ -10,6 +10,7 @@ On macOS, follow-ups are mirrored one-way into the "Flat Hunt" list in Apple Rem
 Run with `uv run app.py`, or `./start.sh` to also open Firefox.
 """
 
+import mimetypes
 import os
 import re
 import shutil
@@ -47,6 +48,9 @@ PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}  # what Firefox renders;
 VIDEO_EXTS = {".mp4", ".m4v", ".webm", ".mov"}  # played in the UI's viewer; keep in sync with VIDEO_RE in index.html
 # Short links carry no coordinates, so these are the only hosts we fetch to expand.
 SHORT_LINK_HOSTS = {"maps.app.goo.gl", "goo.gl"}
+# Listing photos come from housing.com's image CDN, the only host the photo import fetches from.
+# (housing.com itself answers our server with a bot block, which is why the import runs in the browser.)
+PHOTO_CDN = ".housingcdn.com"
 # (upper bound in lakhs, exclusive; folder name). Keep in sync with the price bins in
 # index.html so photo folders match the map colours. Edit freely: the next start moves folders.
 PRICE_BANDS = ((50, "Under 50 L"), (55, "50-55 L"), (60, "55-60 L"), (65, "60-65 L"), (float("inf"), "65+ L"))
@@ -137,6 +141,12 @@ class NoteIn(BaseModel):
 
     body: str = Field(min_length=1)
     due: date | None = None
+
+
+class PhotoImport(BaseModel):
+    """Photo URLs the housing.com bookmark found on a listing, to download into the new flat's folder."""
+
+    urls: list[str] = Field(max_length=60)
 
 
 class NotePatch(BaseModel):
@@ -407,6 +417,24 @@ def resolve_maps_link(text: str) -> tuple[float, float] | None:
         return parse_coords(resp.geturl())
 
 
+def download_photo(url: str, target: Path) -> bool:
+    """Save one listing photo at target plus the extension its type implies. False if skipped or failed."""
+    parts = urlparse(url)
+    # The URLs come from a web page, so fetch only from the photo CDN, never an arbitrary host.
+    if parts.scheme != "https" or not (parts.hostname or "").endswith(PHOTO_CDN):
+        return False
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            ext = mimetypes.guess_extension(resp.headers.get_content_type())
+            if ext not in PHOTO_EXTS:  # an error page or a format the gallery can't show
+                return False
+            target.with_suffix(ext).write_bytes(resp.read())
+    except OSError:  # URLError, HTTPError and timeouts are all OSErrors
+        return False
+    return True
+
+
 app = FastAPI(title="Flat tracker")
 # check_dir=False so importing this module (e.g. from the tests) doesn't need the data folder.
 app.mount("/photos", StaticFiles(directory=PHOTOS_DIR, check_dir=False), name="photos")
@@ -522,6 +550,17 @@ def open_folder(flat_id: int):
     folder.mkdir(parents=True, exist_ok=True)
     subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", str(folder)], check=False)
     return {"path": str(folder)}
+
+
+@app.post("/api/flats/{flat_id}/import-photos")
+def import_photos(flat_id: int, body: PhotoImport):
+    """Download an imported listing's photos into the flat's folder. Best effort: a photo that fails is skipped."""
+    with db() as con:
+        folder = PHOTOS_DIR / fetch_flat(con, flat_id)["photo_dir"]
+    folder.mkdir(parents=True, exist_ok=True)
+    # Numbered names keep the listing's photo order, since the gallery sorts by file name.
+    saved = sum(download_photo(url, folder / f"listing-{i:02d}") for i, url in enumerate(body.urls, 1))
+    return {"saved": saved, "failed": len(body.urls) - saved}
 
 
 @app.get("/api/resolve-maps-link")

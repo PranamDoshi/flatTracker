@@ -98,6 +98,9 @@
   #flat-form { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: center; }
   #flat-form .full { grid-column: 1 / -1; }
   .error { color: #c92a2a; }
+  #import-form { display: grid; gap: 10px; }
+  #import-form p { margin: 0; }
+  #import-form input { width: 100%; box-sizing: border-box; }
 </style>
 </head>
 <body>
@@ -106,6 +109,7 @@
   <a href="#/map">Map</a>
   <span class="spacer"></span>
   <span>Show</span><span id="filter-slot"></span>
+  <button id="import">Import from housing.com</button>
   <button id="add">+ Add lead</button>
 </header>
 <main id="view"></main>
@@ -130,6 +134,18 @@
     <div class="full"><button>Save</button> <button value="cancel" formnovalidate>Cancel</button></div>
   </form>
   <datalist id="list-society"></datalist><datalist id="list-area"></datalist><datalist id="list-source"></datalist>
+</dialog>
+
+<!-- housing.com blocks our server, so the listing opens in the browser and a bookmark there sends its details back -->
+<dialog id="importer">
+  <form id="import-form" method="dialog">
+    <p>Paste a housing.com listing link. The app's share link works too. It opens in a new tab.
+      There, click the <a id="bookmark" title="Drag me to your bookmarks bar">Send to Flat tracker</a> bookmark.
+      A new tab of this app opens with the details filled in, ready for you to review and save.</p>
+    <p class="hint">First time only: drag that link to your bookmarks bar. Cmd+Shift+B shows the bar in Firefox.</p>
+    <input name="link" type="url" required autofocus placeholder="https://housing.com/... or https://dzfki.app.link/...">
+    <div><button>Open listing</button> <button value="cancel" formnovalidate>Cancel</button></div>
+  </form>
 </dialog>
 
 <!-- tabindex lets the dialog take focus itself on open (see the tile click handler) -->
@@ -179,6 +195,8 @@ const form = document.getElementById('flat-form');
 const pinMsg = document.getElementById('pin-msg');
 const viewer = document.getElementById('viewer');
 const stage = viewer.querySelector('.stage');
+const importer = document.getElementById('importer');
+const importForm = document.getElementById('import-form');
 const menuHandlers = {};            // hover menu name -> function called with the picked value
 let filter = 'active';              // header "Show" choice
 let activeMap = null;               // Leaflet map of the current view, torn down on navigation
@@ -190,6 +208,7 @@ let cardGroup = null;               // the building the card is showing, so re-h
 let hideTimer = 0;                  // pending card close
 let viewerItems = [];               // file URLs of the gallery the viewer was opened from
 let viewerIndex = 0;                // which of them the viewer is showing
+let pendingPhotos = [];             // photo URLs of an imported listing; downloaded once Save creates the flat
 
 /** Call the API with an optional JSON body; throw the server's error detail on failure. */
 async function api(path, method = 'GET', body) {
@@ -334,6 +353,7 @@ async function render() {
   try {
     if (page === 'map') await renderMap();
     else if (page === 'flat') await renderFlat(Number(id));
+    else if (page === 'import') await importListing();
     else await renderTable();
   } catch (err) {
     view.innerHTML = `<p class="error">${esc(err.message)}</p>`;
@@ -528,6 +548,7 @@ async function openEditor(flat = {status: 'New'}) {
   editingId = flat.id ?? null;
   await fillSuggestions();
   for (const el of form.elements) if (el.name) el.value = flat[el.name] ?? '';
+  pendingPhotos = flat.photo_urls ?? [];  // only an import sends these; a saved flat's "photos" are files already
   // The status menu writes into the hidden "status" input, so the form posts it like any other field.
   document.getElementById('status-slot').innerHTML = menu('form-status', STATUSES.map((s) => [s, s]), flat.status, (v) => { form.elements.status.value = v; });
   pinMsg.textContent = '';
@@ -551,6 +572,73 @@ async function lookupPin() {
   }
 }
 
+/**
+ * The "Send to Flat tracker" bookmark. It runs inside a housing.com listing tab, not in this app, so it can't
+ * use anything from this page: the app's origin comes in as `app`. It reads only fields our schema has, from
+ * the listing's schema.org data and its labelled fact rows, then opens the app at #/import/<json>.
+ */
+function housingBookmark(app) {
+  const ld = [...document.querySelectorAll('script[type="application/ld+json"]')]
+    .map((s) => { try { return JSON.parse(s.textContent); } catch { return {}; } })
+    .find((d) => d.offers && d.geo);
+  if (!ld) return alert('No listing found here. Open a housing.com flat page, then click this bookmark.');
+  /* Fact rows come in two shapes: <th>label</th><td>value</td> in the overview table,
+     and <div>value</div><div>label</div> in the strip under the photos. */
+  const fact = (...labels) => {
+    for (const label of labels) {
+      const el = [...document.querySelectorAll('th, div')].find((e) => !e.children.length && e.textContent.trim() === label);
+      const value = (el?.tagName === 'TH' ? el.nextElementSibling : el?.previousElementSibling)?.textContent.trim();
+      if (value) return value;
+    }
+    return null;
+  };
+  const sqft = (v) => (/sq\.?\s*ft/i.test(v ?? '') ? parseInt(v.replace(/,/g, ''), 10) : null);  /* another unit stays blank, not wrong */
+  const society = typeof ld.address === 'string' ? ld.address.split(',')[0].trim() : null;
+  /* Photos: the structured-data ones plus page images captioned with the society name (other flats' photos aren't).
+     One per image id, at the CDN's "original" size. */
+  const photos = new Map();
+  const captioned = [...document.images].filter((i) => society && i.alt.toLowerCase().startsWith(society.toLowerCase()));
+  for (const url of [...(ld.image ?? []), ...captioned.map((i) => i.currentSrc)]) {
+    const m = /^(https:\/\/[^/]+\.housingcdn\.com\/[^/]+\/([0-9a-f]{32})\/v0\/)[^/]+\/([^/?]+?)(\.\w+)?(\?.*)?$/.exec(url);
+    if (m && !photos.has(m[2])) photos.set(m[2], `${m[1]}original/${m[3]}.jpg`);
+  }
+  const listing = {
+    society,
+    area: ld.containedInPlace?.name ?? null,
+    bhk: parseFloat(/([\d.]+)\s*BHK/i.exec(document.title)?.[1]) || null,
+    price_lakh: Number(ld.offers.price) / 1e5 || null,
+    carpet_sqft: sqft(fact('Carpet Area')),
+    full_build_sqft: sqft(fact('Super Built Up Area', 'Built Up Area')),
+    floor: fact('Floor'),
+    source: 'Housing.com',
+    contact: [ld.offers.seller].flat()[0]?.name ?? null,
+    lat: ld.geo.latitude,
+    lng: ld.geo.longitude,
+    photo_urls: [...photos.values()],
+  };
+  window.open(`${app}/#/import/${encodeURIComponent(JSON.stringify(listing))}`);
+}
+
+/** #/import/<json> comes from the housing.com bookmark: show the table with the add dialog open and prefilled. */
+async function importListing() {
+  const listing = JSON.parse(decodeURIComponent(location.hash.slice('#/import/'.length)));
+  history.replaceState(null, '', '#/');  // so a reload or Back doesn't import it again
+  await renderTable();
+  await openEditor({status: 'New', ...listing});
+}
+
+/** Download an imported listing's photos into the new flat's folder. The lead is saved by now, so failures only report. */
+async function importPhotos(flatId) {
+  pinMsg.textContent = `Downloading ${pendingPhotos.length} listing photos...`;
+  try {
+    const {saved, failed} = await api(`/api/flats/${flatId}/import-photos`, 'POST', {urls: pendingPhotos});
+    if (failed) alert(`Saved the lead. ${saved} of ${saved + failed} listing photos downloaded.`);
+  } catch (err) {
+    alert(`Saved the lead, but its photos didn't download: ${err.message}`);
+  }
+  pendingPhotos = [];
+}
+
 /** Read the editor form into an API payload; blank fields become null. */
 const formToFlat = () => Object.fromEntries([...new FormData(form)].map(([k, v]) => [k, v.trim() || null]));
 
@@ -561,12 +649,21 @@ form.addEventListener('submit', async (e) => {
   await pinLookup;  // blurring the link field to click Save starts a lookup; don't save before it lands
   const body = formToFlat();
   const saved = editingId ? await api(`/api/flats/${editingId}`, 'PATCH', body) : await api('/api/flats', 'POST', body);
+  if (pendingPhotos.length) await importPhotos(saved.id);
   dialog.close();
   const target = `#/flat/${saved.id}`;
   if (location.hash === target) render(); else location.hash = target;  // hashchange renders otherwise
 });
 document.getElementById('filter-slot').innerHTML = menu('filter', FILTERS, filter, (v) => { filter = v; render(); });
 document.getElementById('add').onclick = () => openEditor();
+document.getElementById('import').onclick = () => { importForm.reset(); importer.showModal(); };
+importForm.addEventListener('submit', (e) => {
+  if (e.submitter?.value === 'cancel') return;
+  // The Open click counts as a user action, so popup blockers let this through. noopener: the listing can't touch this tab.
+  window.open(importForm.elements.link.value.trim(), '_blank', 'noopener');
+});
+// A javascript: link is a bookmarklet once dragged to the bookmarks bar. Encoded, so the source's newlines survive.
+document.getElementById('bookmark').href = 'javascript:' + encodeURIComponent(`(${housingBookmark})(${JSON.stringify(location.origin)})`);
 window.addEventListener('hashchange', render);
 window.addEventListener('unhandledrejection', (e) => alert(e.reason?.message ?? e.reason));
 render();

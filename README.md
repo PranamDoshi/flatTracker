@@ -55,6 +55,18 @@ The home page (`#/`) lists every lead, soonest open follow-up first, with overdu
 - Paste a Google Maps link or a "lat, lng" pair and the pin fills in. Full links, `?q=` links, right-click "copy coordinates" and `maps.app.goo.gl` short links all work. The server follows short links to read the coordinates.
 - Society, area and source suggest values you've already typed. These fields name the photo folders, so a typo would otherwise start a new folder branch.
 
+### Importing from housing.com
+
+"Import from housing.com" fills the add dialog from a listing.
+
+1. Paste the listing link, or the housing.com app's share link, and click "Open listing". It opens in a new tab.
+2. On that tab, click the "Send to Flat tracker" bookmark. Drag it from the import dialog to your bookmarks bar the first time.
+3. A new tab of this app opens with society, area, BHK, price, carpet, full build, floor, contact and the pin filled in. Name stays blank because listings don't give the unit. Review and Save.
+
+Save also downloads the listing's photos into the flat's folder. That's only the photos the page itself carries, usually the first few, not the whole gallery. A photo that fails to download is skipped and the lead still saves.
+
+The bookmark exists because housing.com blocks requests from our server, so the page has to be read in your browser.
+
 ### Notes and follow-ups
 
 Each flat has a timeline. A note with a date becomes a follow-up. A flat can have any number of open follow-ups, and the earliest one drives the table's sort order. Mark a follow-up Done or Cancelled and it stays on the timeline with its closing date. Reopen undoes a mis-click.
@@ -102,6 +114,7 @@ uv run test_folders.py       # folder layout, migration, moves on edit
 uv run test_follow_ups.py    # timeline, follow-up migration, sort order
 uv run test_reminders.py     # Reminders sync with osascript faked
 uv run test_reminders.py --live   # drives the real Reminders app in a throwaway list, then deletes it
+uv run test_import.py        # listing photo import with the network faked
 ```
 
 ## Files
