@@ -1,0 +1,144 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["fastapi>=0.115", "uvicorn>=0.30"]
+# ///
+"""Self-check for the one-way Apple Reminders sync.
+
+Run: uv run test_reminders.py          # fakes osascript, touches nothing outside a temp folder
+     uv run test_reminders.py --live   # also drives the real Reminders app in a throwaway list, then deletes it
+"""
+
+import json
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from datetime import date
+from pathlib import Path
+
+from fastapi import HTTPException
+
+import app
+
+LIVE_LIST = "Flat Hunt self-check"
+
+
+def follow_up(body: str) -> dict:
+    """The timeline entry with this body on flat 1."""
+    return next(n for n in app.get_flat(1)["notes"] if n["body"] == body)
+
+
+def stubbed() -> None:
+    """Each follow-up change sends the right call and keeps reminder_id in step; a refused sync saves nothing."""
+    calls = []
+
+    def fake_reminders(action, _list, reminder_id, *rest):
+        """Record the call; a title starting "FAIL" plays Reminders refusing."""
+        calls.append((action, reminder_id, *rest))
+        if rest and rest[0].startswith("FAIL"):
+            raise HTTPException(502, "Reminders sync failed, nothing was saved: denied")
+        return "" if action == "delete" else reminder_id or f"rem-{len(calls)}"
+
+    app.call_reminders = fake_reminders
+    app.REMINDERS_LIST = "Flat Hunt"  # on even off macOS, since nothing real runs
+    with tempfile.TemporaryDirectory() as tmp:
+        app.DB_PATH = Path(tmp) / "flats.db"
+        app.PHOTOS_DIR = Path(tmp) / "photos"
+        app.init()
+        app.create_flat(app.FlatCreate(name="B-702", society="Shivalik Skyz", area="Bopal", contact="98250 12345"))
+
+        app.create_note(1, app.NoteIn(body="Call broker", due=date(2026, 12, 5)))
+        app.create_note(1, app.NoteIn(body="Seller wants 55 L"))  # a plain note never reaches Reminders
+        assert calls == [("upsert", "", "Call broker (B-702, Shivalik Skyz)",
+                          "Contact: 98250 12345\nBopal\nhttp://127.0.0.1:8765/#/flat/1", "2026-12-05")], calls
+        assert follow_up("Call broker")["reminder_id"] == "rem-1"
+
+        app.update_flat(1, app.FlatPatch(contact="98250 99999", price_lakh=58))
+        assert calls[-1][:2] == ("upsert", "rem-1") and "98250 99999" in calls[-1][3], calls[-1]
+        app.update_flat(1, app.FlatPatch(price_lakh=60))  # not on the reminder, so no call
+        assert len(calls) == 2, calls
+
+        note_id = follow_up("Call broker")["id"]
+        app.update_note(note_id, app.NotePatch(state="done"))
+        assert calls[-1] == ("complete", "rem-1") and follow_up("Call broker")["reminder_id"] == "rem-1"
+        app.update_flat(1, app.FlatPatch(contact="none"))  # only open follow-ups follow contact edits
+        assert len(calls) == 3, calls
+
+        app.update_note(note_id, app.NotePatch(state="open"))  # reopen from done: same reminder, unticked
+        assert calls[-1][:2] == ("upsert", "rem-1")
+        app.update_note(note_id, app.NotePatch(state="cancelled"))
+        assert calls[-1] == ("delete", "rem-1") and follow_up("Call broker")["reminder_id"] is None
+        app.update_note(note_id, app.NotePatch(state="open"))  # reopen from cancelled: a fresh reminder
+        assert calls[-1][:2] == ("upsert", "") and follow_up("Call broker")["reminder_id"] == "rem-6"
+
+        # Reminders refusing rolls the follow-up back instead of saving it unsynced.
+        try:
+            app.create_note(1, app.NoteIn(body="FAIL visit", due=date(2026, 12, 6)))
+            raise AssertionError("a refused sync should raise")
+        except HTTPException as exc:
+            assert exc.status_code == 502
+        assert not any(n["body"] == "FAIL visit" for n in app.get_flat(1)["notes"])
+
+        # A follow-up with no reminder yet (e.g. migrated) gets one on the next start.
+        with sqlite3.connect(app.DB_PATH) as con:
+            con.execute("INSERT INTO notes (flat_id, created_at, body, due, state) "
+                        "VALUES (1, '2026-11-30T10:00:00', 'Old one', '2026-12-09', 'open')")
+        app.init()
+        assert calls[-1][:3] == ("upsert", "", "Old one (B-702, Shivalik Skyz)") and follow_up("Old one")["reminder_id"]
+    print("ok, reminders (stubbed)")
+
+
+def jxa(script: str) -> str:
+    """Run a JXA snippet against Reminders; the live check uses it to act like a person and to read results back."""
+    return subprocess.run(["osascript", "-l", "JavaScript", "-e", script],
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+def read_back(rid: str) -> dict:
+    """The reminder's title, notes, completion, and due/alert as [y, m, d, h, min] in local time.
+
+    No allday field: scripting reports one even for timed reminders, so it tells you nothing.
+    """
+    return json.loads(jxa(f"""
+        const r = Application('Reminders').reminders.byId({json.dumps(rid)});
+        const f = (d) => d && [d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes()];
+        JSON.stringify({{name: r.name(), body: r.body(), done: r.completed(), due: f(r.dueDate()),
+                         alert: f(r.remindMeDate())}})"""))
+
+
+def live() -> None:
+    """Real Reminders: create all-day, move it, add a time by hand, move again (time must survive), tick off, delete."""
+    try:
+        rid = app.call_reminders("upsert", LIVE_LIST, "", "Call broker (B-702)", "Contact: 1", "2026-12-05")
+        got = read_back(rid)
+        assert got["due"] == [2026, 12, 5, 0, 0] and got["name"] == "Call broker (B-702)", got
+        app.call_reminders("upsert", LIVE_LIST, rid, "Call broker (B-702)", "Contact: 1", "2026-12-06")
+        assert read_back(rid)["due"] == [2026, 12, 6, 0, 0], "an all-day reminder moves and stays all-day"
+
+        # What you'd do by hand in Reminders: give it a 15:30 time (the alert follows the due time).
+        jxa(f"Application('Reminders').reminders.byId({json.dumps(rid)}).dueDate = new Date(2026, 11, 6, 15, 30);")
+        app.call_reminders("upsert", LIVE_LIST, rid, "Call broker (B-702, Skyz)", "Contact: 2", "2026-12-07")
+        got = read_back(rid)
+        assert got["due"] == [2026, 12, 7, 15, 30] and got["alert"] == [2026, 12, 7, 15, 30], got
+        assert (got["name"], got["body"]) == ("Call broker (B-702, Skyz)", "Contact: 2"), got
+
+        app.call_reminders("upsert", LIVE_LIST, rid, "Call broker (B-702, Skyz)", "Contact: 2", "2026-12-07")
+        assert read_back(rid)["due"] == [2026, 12, 7, 15, 30], "a same-day sync must leave the time alone"
+
+        assert app.call_reminders("complete", LIVE_LIST, rid) == rid and read_back(rid)["done"] is True
+        assert app.call_reminders("delete", LIVE_LIST, rid) == ""
+        assert app.call_reminders("complete", LIVE_LIST, rid) == "", "a deleted reminder reads as gone"
+    finally:
+        try:
+            jxa(f"const a = Application('Reminders'); a.delete(a.lists.byName({json.dumps(LIVE_LIST)}));")
+        except subprocess.CalledProcessError as exc:
+            print(f"Delete the '{LIVE_LIST}' list in Reminders by hand: {exc.stderr.strip()}")
+    print("ok, reminders (live)")
+
+
+if __name__ == "__main__":
+    real_call = app.call_reminders  # stubbed() swaps it out; live() needs the real one
+    stubbed()
+    if "--live" in sys.argv:
+        app.call_reminders = real_call
+        live()

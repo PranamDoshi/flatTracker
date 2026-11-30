@@ -1,0 +1,513 @@
+<!doctype html>
+<!-- Flat tracker UI: one page, hash-routed views (#/ table, #/map, #/flat/<id>) over the /api endpoints in app.py. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flat tracker</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 0; color: #222; }
+  header { display: flex; gap: 14px; align-items: center; padding: 10px 16px; background: #f4f4f5; border-bottom: 1px solid #ddd; position: sticky; top: 0; z-index: 1001; }
+  header a { font-weight: 600; text-decoration: none; color: #1f4e8c; }
+  header .spacer { flex: 1; }
+  main { padding: 16px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #eee; white-space: nowrap; }
+  th { background: #fafafa; }
+  tr.overdue td { background: #ffe3e3; }
+  tr.overdue td:first-child { color: #c92a2a; font-weight: 600; }
+  .badge { color: #fff; padding: 2px 8px; border-radius: 10px; font-size: 12px; }
+  /* Hover menu: opens on hover (or keyboard focus), applies on click. Replaces <select>, which browsers only open on click. */
+  .menu { position: relative; display: inline-block; }
+  .menu-current { min-width: 9em; text-align: left; }
+  .menu-list { display: none; position: absolute; top: 100%; left: 0; z-index: 1100; min-width: 100%; padding: 4px 0;
+    background: #fff; border: 1px solid #ccc; border-radius: 6px; box-shadow: 0 4px 12px rgba(0, 0, 0, .15); }
+  header .menu-list { left: auto; right: 0; }  /* header menus sit near the right edge */
+  .menu:hover .menu-list { display: block; }
+  .menu:has(:focus-visible) .menu-list { display: block; }  /* own rule: a browser without :has() drops only this one */
+  .menu.picked .menu-list { display: none; }  /* closes on pick even while the mouse is still over it */
+  .menu-list button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 5px 12px; white-space: nowrap; font: inherit; cursor: pointer; }
+  .menu-list button:hover, .menu-list button:focus-visible { background: #eef4ff; }
+  .menu-list button.on { font-weight: 600; }
+  .map-full { height: calc(100vh - 120px); }
+  .map-mini { height: 280px; max-width: 760px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin: 0 0 12px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+  .pin .pill { position: absolute; transform: translate(-50%, -50%); display: flex; gap: 2px; padding: 2px; background: #fff; border-radius: 10px; box-shadow: 0 1px 4px rgba(0, 0, 0, .45); }
+  .pin .dot { width: 14px; height: 14px; margin: 0; }
+  /* Map hover card: one at a time, full map height, beside the hovered icon (left/right/width set in JS).
+     A sibling of the map, not inside it, so scrolling it never zooms the map. */
+  .map-wrap { position: relative; }
+  .card { position: absolute; top: 8px; bottom: 8px; z-index: 1000; display: none; flex-direction: column; gap: 8px; padding: 12px; box-sizing: border-box;
+    background: #fff; border-radius: 8px; box-shadow: 0 4px 16px rgba(0, 0, 0, .3); }
+  .card.open { display: flex; }
+  .card h3 { margin: 0; font-size: 15px; }
+  /* Flats in one building share the card evenly: side by side while 260 px columns fit, then rows splitting the height. */
+  .card .flats { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); grid-auto-rows: minmax(0, 1fr); gap: 10px; }
+  .card section { display: flex; flex-direction: column; gap: 6px; min-height: 0; padding: 8px; border: 1px solid #e4e4e7; border-radius: 6px; }
+  .card section p { margin: 0; }
+  /* Photos and timeline each scroll. When both overflow they shrink in proportion to their length,
+     and photos never take more than 60%, so a long gallery can't squeeze the timeline out. */
+  .card .gallery { flex: 0 1 auto; min-height: 0; max-height: 60%; overflow-y: auto; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .card .timeline { flex: 1 1 auto; min-height: 0; overflow-y: auto; margin: 0; }
+  .card .timeline li { margin-bottom: 4px; }
+  .flat-head { display: flex; gap: 12px; align-items: center; }
+  .flat-head h1 { margin-bottom: 0; }
+  .facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; max-width: 760px; }
+  .facts dt { color: #666; }
+  .facts dd { margin: 0; }
+  .hint { color: #777; font-size: 12px; }
+  .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
+  .gallery img, .gallery video { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 4px; }
+  .gallery video { background: #000; }
+  #note-form { display: flex; gap: 8px; max-width: 760px; align-items: flex-start; }
+  #note-form textarea { flex: 1; }
+  #note-form label { display: flex; flex-direction: column; font-size: 12px; color: #666; }
+  .timeline { list-style: none; padding: 0; max-width: 760px; }
+  .timeline li { border-left: 3px solid #ccd; padding: 4px 10px; margin-bottom: 8px; }
+  .timeline time { display: block; color: #777; font-size: 12px; }
+  .timeline .body { white-space: pre-wrap; }
+  /* Follow-ups: the left border and tag carry the state; cancelled ones are struck through. */
+  .timeline li.fu { border-left-color: #2b7bd6; }
+  .timeline li.fu.overdue { border-left-color: #c92a2a; }
+  .timeline li.fu.done { border-left-color: #2f9e44; }
+  .timeline li.fu.cancelled { border-left-color: #adb5bd; color: #777; }
+  .timeline li.fu.cancelled .body { text-decoration: line-through; }
+  .tag { font-size: 12px; padding: 0 6px; border-radius: 8px; background: #eef4ff; margin: 0 4px; }
+  .overdue > .tag { background: #ffe3e3; color: #c92a2a; }
+  .timeline button { font-size: 12px; padding: 0 6px; }
+  /* visible overflow so the status menu can open past the dialog's edge instead of scrolling inside it */
+  dialog { border: 1px solid #ccc; border-radius: 8px; width: min(560px, 92vw); overflow: visible; }
+  #flat-form { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: center; }
+  #flat-form .full { grid-column: 1 / -1; }
+  .error { color: #c92a2a; }
+</style>
+</head>
+<body>
+<header>
+  <a href="#/">Follow-ups</a>
+  <a href="#/map">Map</a>
+  <span class="spacer"></span>
+  <span>Show</span><span id="filter-slot"></span>
+  <button id="add">+ Add lead</button>
+</header>
+<main id="view"></main>
+
+<dialog id="editor">
+  <form id="flat-form" method="dialog">
+    <label for="f-name">Flat name *</label><input id="f-name" name="name" required placeholder="Tower and unit, e.g. B-702">
+    <label for="f-society">Society</label><input id="f-society" name="society" list="list-society" placeholder="Shivalik Skyz">
+    <label for="f-area">Area</label><input id="f-area" name="area" list="list-area" placeholder="Bopal">
+    <label for="f-bhk">BHK</label><input id="f-bhk" name="bhk" type="number" step="0.5" min="0">
+    <label for="f-price">Price (lakh ₹)</label><input id="f-price" name="price_lakh" type="number" step="any" min="0">
+    <label for="f-carpet">Carpet (sq ft)</label><input id="f-carpet" name="carpet_sqft" type="number" step="1" min="0">
+    <label for="f-build">Full build (sq ft)</label><input id="f-build" name="full_build_sqft" type="number" step="1" min="0">
+    <label for="f-floor">Floor</label><input id="f-floor" name="floor" placeholder="7 of 12">
+    <label for="f-source">Source</label><input id="f-source" name="source" list="list-source">
+    <label for="f-contact">Contact</label><input id="f-contact" name="contact">
+    <label for="f-maps">Maps link</label><input id="f-maps" name="maps_link" placeholder="Paste a Google Maps link or lat, lng">
+    <span></span><span id="pin-msg" class="hint"></span>
+    <label for="f-lat">Lat / lng</label>
+    <span><input id="f-lat" name="lat" type="number" step="any"> <input name="lng" type="number" step="any" aria-label="Longitude"></span>
+    <span>Status</span><span><input type="hidden" name="status"><span id="status-slot"></span></span>
+    <div class="full"><button>Save</button> <button value="cancel" formnovalidate>Cancel</button></div>
+  </form>
+  <datalist id="list-society"></datalist><datalist id="list-area"></datalist><datalist id="list-source"></datalist>
+</dialog>
+
+<script>
+const STATUSES = ['New', 'Visited', 'Shortlisted', 'Rejected'];
+const STATUS_COLORS = {New: '#2b7bd6', Visited: '#e08a1e', Shortlisted: '#2f9e44', Rejected: '#868e96'};
+const SOURCES = ['Housing.com', '99acres', 'MagicBricks', 'NoBroker', 'Seller', 'Broker (WhatsApp)'];
+const FILTERS = [['active', 'Active (hide rejected)'], ['Shortlisted', 'Wishlist (shortlisted)'], ['New', 'New'],
+  ['Visited', 'Visited'], ['Rejected', 'Rejected'], ['all', 'All']];
+const AHMEDABAD = [23.0225, 72.5714];
+const SAME_BUILDING_M = 25;  // pins closer than this share one map marker
+const VIDEO_RE = /\.(mp4|m4v|webm|mov)$/i;  // keep in sync with VIDEO_EXTS in app.py
+const CARD_HIDE_MS = 300;    // time to cross from an icon into its hover card before it closes
+const CARD_FLAT_PX = 480;    // hover card width wanted per flat, capped by the room beside the icon
+// One blue, light to dark: 7 steps with even lightness gaps, checked with the dataviz palette validator
+// (one hue, visible step gaps, lightest step still clears 2:1 on white). Metrics with fewer bins take
+// evenly spaced steps so neighbouring bins stay easy to tell apart.
+const SHADES = ['#7eb8fe', '#499efe', '#2b85e5', '#016ccb', '#0056a4', '#01417e', '#002d5b'];
+const NO_DATA = '#d0d0d0';
+const shade = (i, n) => SHADES[Math.round(i * (SHADES.length - 1) / (n - 1))];
+// "Colour by" options. Bins are [upper bound (exclusive), legend label]; values below the first range land in it.
+// Price bins must match PRICE_BANDS in app.py, which names the photo folders.
+const METRICS = {
+  price_lakh: {label: 'Price', value: (f) => f.price_lakh,
+    bins: [[50, 'under 50 L'], [55, '50-55 L'], [60, '55-60 L'], [65, '60-65 L'], [Infinity, '65+ L']]},
+  carpet_sqft: {label: 'Carpet area', value: (f) => f.carpet_sqft,
+    bins: [[600, 'under 600 sq ft'], [700, '600-700'], [800, '700-800'], [900, '800-900'], [Infinity, '900+']]},
+  full_build_sqft: {label: 'Full build area', value: (f) => f.full_build_sqft,
+    bins: [[900, 'under 900 sq ft'], [1000, '900-1000'], [1100, '1000-1100'], [1200, '1100-1200'], [1400, '1200-1400'], [Infinity, '1400+']]},
+  bhk: {label: 'BHK', value: (f) => f.bhk, bins: [[3, '2 BHK'], [Infinity, '3 BHK']]},  // 2.5 counts as 2, 4+ as 3
+  rate: {label: '₹ per sq ft', value: (f) => ratePerSqft(f),
+    bins: [[4000, 'under ₹4k/sq ft'], [5000, '4-5k'], [6000, '5-6k'], [7000, '6-7k'], [8000, '7-8k'], [9000, '8-9k'], [Infinity, '9k+']]},
+  carpet_pct: {label: 'Carpet % of full build', value: (f) => carpetPct(f),
+    bins: [[55, 'under 55%'], [60, '55-60%'], [65, '60-65%'], [70, '65-70%'], [Infinity, '70%+']]},
+};
+const view = document.getElementById('view');
+const dialog = document.getElementById('editor');
+const form = document.getElementById('flat-form');
+const pinMsg = document.getElementById('pin-msg');
+const menuHandlers = {};            // hover menu name -> function called with the picked value
+let filter = 'active';              // header "Show" choice
+let activeMap = null;               // Leaflet map of the current view, torn down on navigation
+let colorBy = 'status';             // map colouring; kept across visits to the map
+let editingId = null;               // null while adding a new lead
+let pinLookup = Promise.resolve();  // in-flight Maps link lookup; Save waits for it
+let card = null;                    // the map's hover card element, while the map is shown
+let cardGroup = null;               // the building the card is showing, so re-hovering doesn't restart a video
+let hideTimer = 0;                  // pending card close
+
+/** Call the API with an optional JSON body; throw the server's error detail on failure. */
+async function api(path, method = 'GET', body) {
+  const res = await fetch(path, {method, headers: {'Content-Type': 'application/json'}, body: body && JSON.stringify(body)});
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail ?? res.statusText));
+  return data;
+}
+
+/** Escape user text before it goes into innerHTML (WhatsApp pastes are full of < and &). */
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+
+/** Today's local date as YYYY-MM-DD, the same format follow-ups are stored in. */
+const today = () => new Date().toLocaleDateString('en-CA');
+
+/** Price in lakhs shown the way listings quote it: "₹85 L" or "₹1.2 Cr". */
+const fmtPrice = (lakh) => lakh == null ? '' : lakh >= 100 ? `₹${+(lakh / 100).toFixed(2)} Cr` : `₹${lakh} L`;
+
+/** Rupees per sq ft of full build area, the way the market quotes it; null if either is missing. */
+const ratePerSqft = (f) => f.price_lakh && f.full_build_sqft ? f.price_lakh * 1e5 / f.full_build_sqft : null;
+const fmtRate = (rate) => rate == null ? '' : `₹${Math.round(rate).toLocaleString('en-IN')}/sq ft`;
+
+/** Carpet as a percentage of full build: how much of what you pay for is usable floor. */
+const carpetPct = (f) => f.carpet_sqft && f.full_build_sqft ? 100 * f.carpet_sqft / f.full_build_sqft : null;
+const fmtPct = (pct) => pct == null ? '' : `${Math.round(pct)}%`;
+
+/** "Shivalik Skyz, Bopal" from whichever of the two is filled in. */
+const place = (f) => [f.society, f.area].filter(Boolean).join(', ');
+
+/** "2026-12-05: Call broker" for the earliest open follow-up (the API derives both fields from the timeline). */
+const followUp = (f) => [f.next_follow_up, f.follow_up_label].filter(Boolean).join(': ');
+
+/** One gallery tile, shared by the flat page and the map card: videos play in place, photos open full size in a new tab. */
+const mediaTile = (src) => VIDEO_RE.test(src)
+  ? `<video src="${esc(src)}" controls preload="metadata"></video>`
+  : `<a href="${esc(src)}" target="_blank"><img src="${esc(src)}" loading="lazy" alt=""></a>`;
+
+/** One label/value row for the flat page; empty values are skipped. */
+const fact = (label, value) => value == null || value === '' ? '' : `<dt>${label}</dt><dd>${esc(value)}</dd>`;
+
+/** One timeline entry, shared by the flat page and map popups. Follow-ups show their due date and state;
+ *  withActions adds Done/Cancel (or Reopen) buttons, which only the flat page wires up. */
+function noteItem(n, withActions = false) {
+  const time = `<time>${n.created_at.replace('T', ' ').slice(0, 16)}</time>`;
+  if (!n.due) return `<li>${time}<div class="body">${esc(n.body)}</div></li>`;
+  const overdue = n.state === 'open' && n.due < today();
+  const tag = n.state === 'open' ? (overdue ? 'overdue' : 'open') : `${n.state} ${n.closed_at.slice(0, 10)}`;
+  const button = (state, label) => `<button type="button" data-note="${n.id}" data-state="${state}">${label}</button>`;
+  const actions = !withActions ? '' : n.state === 'open' ? button('done', 'Done') + ' ' + button('cancelled', 'Cancel') : button('open', 'Reopen');
+  return `<li class="fu ${n.state}${overdue ? ' overdue' : ''}">${time}<b>Follow up ${n.due}</b><span class="tag">${tag}</span>${actions}<div class="body">${esc(n.body)}</div></li>`;
+}
+
+/** Hover menu markup; options are [value, label] pairs and onPick runs with the clicked value. */
+function menu(name, options, value, onPick) {
+  menuHandlers[name] = onPick;
+  const current = options.find(([v]) => v === value)?.[1] ?? value;
+  const items = options.map(([v, label]) => `<button type="button" data-value="${esc(v)}" class="${v === value ? 'on' : ''}">${esc(label)}</button>`).join('');
+  return `<span class="menu" data-menu="${name}"><button type="button" class="menu-current">${esc(current)} ▾</button><span class="menu-list">${items}</span></span>`;
+}
+
+/** Apply a hover menu pick: mark it, relabel the button, close the list, run the menu's handler. */
+document.addEventListener('click', (e) => {
+  const item = e.target.closest('.menu-list button');
+  if (!item) return;
+  const box = item.closest('.menu');
+  box.querySelectorAll('.menu-list button').forEach((b) => b.classList.toggle('on', b === item));
+  box.querySelector('.menu-current').textContent = `${item.textContent} ▾`;
+  box.classList.add('picked');
+  item.blur();
+  menuHandlers[box.dataset.menu](item.dataset.value);
+});
+/** Re-arm a picked menu once the mouse leaves it, so the next hover opens it again. */
+document.addEventListener('mouseover', (e) => {
+  for (const box of document.querySelectorAll('.menu.picked')) if (!box.contains(e.target)) box.classList.remove('picked');
+});
+
+/** Header filter. "active" hides rejected leads; "Shortlisted" doubles as the wishlist. */
+const matchesFilter = (flat) => filter === 'all' || (filter === 'active' ? flat.status !== 'Rejected' : flat.status === filter);
+
+/** Dot colour for a flat under the current "Colour by" choice; grey when the value is missing. */
+function flatColor(f) {
+  if (colorBy === 'status') return STATUS_COLORS[f.status];
+  const {value, bins} = METRICS[colorBy];
+  const v = value(f);
+  return v == null ? NO_DATA : shade(bins.findIndex(([upper]) => v < upper), bins.length);
+}
+
+/** Legend entries for the current "Colour by" choice. */
+function legendHtml() {
+  const bins = METRICS[colorBy]?.bins;
+  const items = bins
+    ? [...bins.map(([, label], i) => [shade(i, bins.length), label]), [NO_DATA, 'not filled in']]
+    : STATUSES.map((s) => [STATUS_COLORS[s], s]);
+  return items.map(([color, label]) => `<span><i class="dot" style="background:${color}"></i>${label}</span>`).join('');
+}
+
+/** Leaflet map on OpenStreetMap tiles: free, no key, attribution required by OSM. */
+function baseMap(elId, center, zoom) {
+  const map = L.map(elId).setView(center, zoom);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'}).addTo(map);
+  return map;
+}
+
+/** Pick the view from the URL hash and render it. */
+async function render() {
+  if (activeMap) { activeMap.remove(); activeMap = null; }
+  const [, page, id] = location.hash.split('/');
+  try {
+    if (page === 'map') await renderMap();
+    else if (page === 'flat') await renderFlat(Number(id));
+    else await renderTable();
+  } catch (err) {
+    view.innerHTML = `<p class="error">${esc(err.message)}</p>`;
+  }
+}
+
+/** Follow-up table: soonest due first (the API sorts), overdue rows in red. */
+async function renderTable() {
+  const flats = (await api('/api/flats')).filter(matchesFilter);
+  if (!flats.length) { view.innerHTML = '<p>No leads match this filter. Use "+ Add lead" to add one.</p>'; return; }
+  const now = today();
+  const rows = flats.map((f) => `
+    <tr class="${f.next_follow_up && f.next_follow_up < now ? 'overdue' : ''}">
+      <td>${esc(f.next_follow_up)}</td>
+      <td>${esc(f.follow_up_label)}${f.open_follow_ups > 1 ? ` <span class="hint">+${f.open_follow_ups - 1} more</span>` : ''}</td>
+      <td><a href="#/flat/${f.id}">${esc(f.name)}</a></td>
+      <td>${esc(f.society)}</td><td>${esc(f.area)}</td>
+      <td>${esc(f.bhk)}</td><td>${fmtPrice(f.price_lakh)}</td>
+      <td>${esc(f.carpet_sqft)}</td><td>${esc(f.full_build_sqft)}</td><td>${esc(f.floor)}</td>
+      <td><span class="badge" style="background:${STATUS_COLORS[f.status]}">${f.status}</span></td>
+      <td>${esc(f.source)}</td><td>${esc(f.contact)}</td><td>${f.last_update.slice(0, 10)}</td>
+    </tr>`).join('');
+  view.innerHTML = `<table>
+    <thead><tr><th>Follow-up</th><th>To do</th><th>Flat</th><th>Society</th><th>Area</th><th>BHK</th><th>Price</th>
+      <th>Carpet sq ft</th><th>Full build sq ft</th><th>Floor</th><th>Status</th><th>Source</th><th>Contact</th><th>Updated</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+
+/** Cluster flats whose pins are within SAME_BUILDING_M of a group's first pin. ponytail: O(n²), fine for hundreds of leads. */
+function groupByBuilding(flats) {
+  const groups = [];
+  for (const f of flats) {
+    const group = groups.find((g) => L.latLng(g[0].lat, g[0].lng).distanceTo([f.lat, f.lng]) <= SAME_BUILDING_M);
+    if (group) group.push(f); else groups.push([f]);
+  }
+  return groups;
+}
+
+/** Hover card body for one building: a section per flat with its facts, follow-up, photos/videos and timeline. */
+function cardHtml(group) {
+  const sections = group.map((f) => {
+    const facts = [f.floor && `Floor ${f.floor}`, f.bhk && `${f.bhk} BHK`, fmtPrice(f.price_lakh),
+      f.carpet_sqft && `carpet ${f.carpet_sqft} sq ft`, f.full_build_sqft && `full build ${f.full_build_sqft} sq ft`,
+      carpetPct(f) != null && `carpet ${fmtPct(carpetPct(f))}`, fmtRate(ratePerSqft(f))].filter(Boolean).map(esc).join(' · ');
+    const due = followUp(f) ? `<p>Follow-up ${esc(followUp(f))}</p>` : '';
+    const media = f.photos.length ? `<div class="gallery">${f.photos.map(mediaTile).join('')}</div>` : '<p class="hint">No photos yet</p>';
+    const notes = f.notes.length ? `<ol class="timeline">${f.notes.map((n) => noteItem(n)).join('')}</ol>` : '<p class="hint">No notes yet</p>';
+    return `<section>
+      <p><b><i class="dot" style="background:${flatColor(f)}"></i><a href="#/flat/${f.id}">${esc(f.name)}</a></b>
+      <span class="badge" style="background:${STATUS_COLORS[f.status]}">${f.status}</span></p>
+      <p>${facts}</p>${due}${media}${notes}</section>`;
+  });
+  const title = [place(group[0]), group.length > 1 && `${group.length} flats`].filter(Boolean).join(' · ');
+  return `${title ? `<h3>${esc(title)}</h3>` : ''}<div class="flats">${sections.join('')}</div>`;
+}
+
+/** Show one building's card beside its icon, on the side with more room, so it never covers the icon itself. */
+function showCard(group, marker) {
+  clearTimeout(hideTimer);
+  if (cardGroup === group) return;  // still the same building: keep it as is, a video may be playing
+  cardGroup = group;
+  const {x} = activeMap.latLngToContainerPoint(marker.getLatLng());
+  const mapWidth = activeMap.getSize().x;
+  // Clears the pill (wider with more flats) by 10 px: short enough to cross in CARD_HIDE_MS.
+  const gap = marker.getElement().firstElementChild.offsetWidth / 2 + 10;
+  const onRight = x > mapWidth / 2;
+  const room = (onRight ? x : mapWidth - x) - gap - 8;
+  card.style.width = `${Math.min(group.length * CARD_FLAT_PX, room)}px`;
+  card.style.left = onRight ? 'auto' : `${x + gap}px`;
+  card.style.right = onRight ? `${mapWidth - x + gap}px` : 'auto';
+  card.innerHTML = cardHtml(group);
+  card.classList.add('open');
+}
+
+/** Close the card and drop its content, which also stops a playing video. */
+function hideCard() {
+  clearTimeout(hideTimer);
+  card.classList.remove('open');
+  card.innerHTML = '';
+  cardGroup = null;
+}
+
+/** Close the card shortly after the pointer leaves the icon or card, unless it lands on one of them first. */
+const hideCardSoon = () => { clearTimeout(hideTimer); hideTimer = setTimeout(hideCard, CARD_HIDE_MS); };
+
+/** One marker per building: a pill with a dot per flat, each in that flat's colour. Hovering it opens the card. */
+function buildingMarker(group) {
+  const dots = group.map((f) => `<i class="dot" style="background:${flatColor(f)}"></i>`).join('');
+  const marker = L.marker([group[0].lat, group[0].lng], {icon: L.divIcon({className: 'pin', html: `<span class="pill">${dots}</span>`, iconSize: null})});
+  marker.on('mouseover', () => showCard(group, marker));
+  marker.on('mouseout', hideCardSoon);
+  return marker;
+}
+
+/** Every pinned lead on one map, grouped by building, coloured by the "Colour by" choice. */
+async function renderMap() {
+  const flats = (await api('/api/flats')).filter(matchesFilter);
+  const groups = groupByBuilding(flats.filter((f) => f.lat != null));
+  const unpinned = flats.filter((f) => f.lat == null).length;
+  const options = [['status', 'Status'], ...Object.entries(METRICS).map(([key, m]) => [key, m.label])];
+  // Redraw markers in place on a colour change so the map keeps its zoom and position.
+  const draw = () => {
+    layer.clearLayers();
+    document.getElementById('legend').innerHTML = legendHtml();
+    for (const group of groups) buildingMarker(group).addTo(layer);
+  };
+  view.innerHTML = `<div class="legend"><span>Colour by</span>${menu('color-by', options, colorBy, (v) => { colorBy = v; draw(); })}
+    <span class="legend" id="legend"></span>${unpinned ? `<span class="hint">${unpinned} lead(s) have no pin yet</span>` : ''}</div>
+    <div class="map-wrap"><div id="map" class="map-full"></div><div id="card" class="card"></div></div>`;
+  card = document.getElementById('card');
+  card.onmouseenter = () => clearTimeout(hideTimer);
+  card.onmouseleave = hideCardSoon;
+  activeMap = baseMap('map', AHMEDABAD, 12);
+  activeMap.on('movestart zoomstart', hideCard);  // the card is placed for where the icon was
+  const layer = L.layerGroup().addTo(activeMap);
+  draw();
+  if (groups.length) activeMap.fitBounds(L.latLngBounds(groups.map((g) => [g[0].lat, g[0].lng])), {padding: [40, 40], maxZoom: 15});
+}
+
+/** Flat page: facts, quick status change, pin map, photo gallery, notes timeline. */
+async function renderFlat(id) {
+  const f = await api(`/api/flats/${id}`);
+  const hasPin = f.lat != null;
+  const mapsHref = /^https?:\/\//.test(f.maps_link ?? '') ? f.maps_link : null;  // never render javascript: links
+  const photos = f.photos.map(mediaTile).join('');
+  const statusMenu = menu('flat-status', STATUSES.map((s) => [s, s]), f.status, async (status) => {
+    await api(`/api/flats/${id}`, 'PATCH', {status});
+    render();
+  });
+  view.innerHTML = `
+    <div class="flat-head">
+      <h1>${esc(f.name)}</h1>${statusMenu}<button id="edit">Edit</button>
+    </div>
+    <p class="hint">${esc(place(f))}</p>
+    <dl class="facts">
+      ${fact('BHK', f.bhk)}${fact('Price', fmtPrice(f.price_lakh))}
+      ${fact('Carpet', f.carpet_sqft && f.carpet_sqft + ' sq ft')}${fact('Full build', f.full_build_sqft && f.full_build_sqft + ' sq ft')}
+      ${fact('Carpet % of full build', fmtPct(carpetPct(f)))}${fact('Rate (full build)', fmtRate(ratePerSqft(f)))}
+      ${fact('Floor', f.floor)}${fact('Source', f.source)}${fact('Contact', f.contact)}
+      ${fact('Next follow-up', followUp(f))}${fact('Last update', f.last_update.replace('T', ' '))}
+      ${mapsHref ? `<dt>Maps</dt><dd><a href="${esc(mapsHref)}" target="_blank" rel="noopener">Open in Google Maps</a></dd>` : ''}
+    </dl>
+    <h2>Location</h2>
+    <div id="mini-map" class="map-mini"></div>
+    <p class="hint">${hasPin ? 'Click the map to move the pin.' : 'No pin yet. Click the map to set one.'}</p>
+    <h2>Photos and videos <button id="open-folder">Open folder</button></h2>
+    <p class="hint">${esc(f.photos_dir)}</p>
+    <div class="gallery">${photos || '<p class="hint">Nothing yet. Click "Open folder", drop photos (JPG, PNG) or videos (MP4, MOV) in, then reload.</p>'}</div>
+    <h2>Notes and follow-ups</h2>
+    <form id="note-form">
+      <textarea name="body" required rows="3" placeholder="A note, or what to follow up on (pick a date to make it a follow-up)"></textarea>
+      <label>Follow up on<input type="date" name="due"></label>
+      <button>Add</button>
+    </form>
+    <ol class="timeline">${f.notes.map((n) => noteItem(n, true)).join('')}</ol>`;
+
+  activeMap = baseMap('mini-map', hasPin ? [f.lat, f.lng] : AHMEDABAD, hasPin ? 16 : 12);
+  if (hasPin) L.marker([f.lat, f.lng]).addTo(activeMap);
+  activeMap.on('click', async (e) => {
+    if (hasPin && !confirm('Move the pin here?')) return;  // a stray click shouldn't silently lose the real location
+    await api(`/api/flats/${id}`, 'PATCH', {lat: +e.latlng.lat.toFixed(6), lng: +e.latlng.lng.toFixed(6)});
+    render();
+  });
+  document.getElementById('edit').onclick = () => openEditor(f);
+  document.getElementById('open-folder').onclick = () => api(`/api/flats/${id}/open-folder`, 'POST');
+  document.getElementById('note-form').onsubmit = async (e) => {
+    e.preventDefault();
+    await api(`/api/flats/${id}/notes`, 'POST', {body: e.target.body.value, due: e.target.due.value || null});
+    render();
+  };
+  // Done / Cancel / Reopen on follow-ups: the entry stays on the timeline with its new state.
+  view.querySelector('.timeline').onclick = async (e) => {
+    const b = e.target.closest('button[data-state]');
+    if (!b) return;
+    await api(`/api/notes/${b.dataset.note}`, 'PATCH', {state: b.dataset.state});
+    render();
+  };
+}
+
+/** Suggest values already typed (plus common sources): society/area/source name photo folders, so one typo starts a new branch. */
+async function fillSuggestions() {
+  const flats = await api('/api/flats');
+  for (const field of ['society', 'area', 'source']) {
+    const values = new Set(flats.map((f) => f[field]).filter(Boolean));
+    if (field === 'source') SOURCES.forEach((s) => values.add(s));
+    document.getElementById(`list-${field}`).innerHTML = [...values].sort().map((v) => `<option value="${esc(v)}">`).join('');
+  }
+}
+
+/** Open the add/edit dialog, prefilled from a flat (or blank for a new lead). */
+async function openEditor(flat = {status: 'New'}) {
+  editingId = flat.id ?? null;
+  await fillSuggestions();
+  for (const el of form.elements) if (el.name) el.value = flat[el.name] ?? '';
+  // The status menu writes into the hidden "status" input, so the form posts it like any other field.
+  document.getElementById('status-slot').innerHTML = menu('form-status', STATUSES.map((s) => [s, s]), flat.status, (v) => { form.elements.status.value = v; });
+  pinMsg.textContent = '';
+  dialog.showModal();
+}
+
+/** Resolve the pasted Maps link into the lat/lng boxes. Never rejects, so Save can await it. */
+async function lookupPin() {
+  const input = form.elements.maps_link;
+  const url = input.value.match(/https?:\/\/\S+/);  // Maps "Share" text has the place name before the link
+  if (url) input.value = url[0];
+  if (!input.value.trim()) return;
+  pinMsg.textContent = 'Looking up pin...';
+  try {
+    const {lat, lng} = await api(`/api/resolve-maps-link?link=${encodeURIComponent(input.value)}`);
+    form.elements.lat.value = lat;
+    form.elements.lng.value = lng;
+    pinMsg.textContent = `Pin found: ${lat}, ${lng}`;
+  } catch (err) {
+    pinMsg.textContent = err.message;
+  }
+}
+
+/** Read the editor form into an API payload; blank fields become null. */
+const formToFlat = () => Object.fromEntries([...new FormData(form)].map(([k, v]) => [k, v.trim() || null]));
+
+form.elements.maps_link.addEventListener('change', () => { pinLookup = lookupPin(); });
+form.addEventListener('submit', async (e) => {
+  if (e.submitter?.value === 'cancel') return;  // method="dialog" closes it for us
+  e.preventDefault();
+  await pinLookup;  // blurring the link field to click Save starts a lookup; don't save before it lands
+  const body = formToFlat();
+  const saved = editingId ? await api(`/api/flats/${editingId}`, 'PATCH', body) : await api('/api/flats', 'POST', body);
+  dialog.close();
+  const target = `#/flat/${saved.id}`;
+  if (location.hash === target) render(); else location.hash = target;  // hashchange renders otherwise
+});
+document.getElementById('filter-slot').innerHTML = menu('filter', FILTERS, filter, (v) => { filter = v; render(); });
+document.getElementById('add').onclick = () => openEditor();
+window.addEventListener('hashchange', render);
+window.addEventListener('unhandledrejection', (e) => alert(e.reason?.message ?? e.reason));
+render();
+</script>
+</body>
+</html>

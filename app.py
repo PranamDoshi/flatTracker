@@ -1,0 +1,542 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["fastapi>=0.115", "uvicorn>=0.30"]
+# ///
+"""Flat tracker: a local FastAPI + SQLite app for flat leads in Ahmedabad.
+
+Serves the single-page UI, a small JSON API, and photos and videos straight from disk,
+filed as photos/<source>/<price band>/<area>/<society>/<flat name> #<id>/.
+On macOS, follow-ups are mirrored one-way into the "Flat Hunt" list in Apple Reminders.
+Run with `uv run app.py`, or `./start.sh` to also open Firefox.
+"""
+
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import urllib.request
+from collections import defaultdict
+from contextlib import contextmanager
+from datetime import date, datetime
+from pathlib import Path
+from typing import Literal
+from urllib.parse import quote, unquote, urlparse
+
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
+
+HERE = Path(__file__).parent
+# Data lives outside the code folder so a code reset never touches leads or photos.
+DATA_DIR = Path(os.environ.get("FLATHUNT_DIR", Path.home() / "FlatHunt")).expanduser()
+DB_PATH = DATA_DIR / "flats.db"
+PHOTOS_DIR = DATA_DIR / "photos"
+PORT = 8765  # off 8000/8080 so it doesn't fight other dev servers
+APP_URL = f"http://127.0.0.1:{PORT}"
+# Apple Reminders list that follow-ups are mirrored into. None turns syncing off (Linux, and the tests).
+REMINDERS_LIST = "Flat Hunt" if sys.platform == "darwin" else None
+# Flat fields a reminder shows; editing any of them refreshes the flat's open reminders.
+REMINDER_FIELDS = ("name", "society", "area", "contact")
+
+STATUSES = ("New", "Visited", "Shortlisted", "Rejected")
+PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}  # what Firefox renders; HEIC is not one
+VIDEO_EXTS = {".mp4", ".m4v", ".webm", ".mov"}  # played inline; keep in sync with VIDEO_RE in index.html
+# Short links carry no coordinates, so these are the only hosts we fetch to expand.
+SHORT_LINK_HOSTS = {"maps.app.goo.gl", "goo.gl"}
+# (upper bound in lakhs, exclusive; folder name). Keep in sync with the price bins in
+# index.html so photo folders match the map colours. Edit freely: the next start moves folders.
+PRICE_BANDS = ((50, "Under 50 L"), (55, "50-55 L"), (60, "55-60 L"), (65, "60-65 L"), (float("inf"), "65+ L"))
+
+# Ordered by precision: !3d/!4d is the dropped pin; a bare "lat,lng" pair comes from
+# @lat,lng,zoom (viewport centre), ?q=lat,lng, or right-click "copy coordinates".
+# The lookbehind stops "123.5" from matching as "23.5".
+COORD_PATTERNS = (
+    re.compile(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)"),
+    re.compile(r"(?<![\d.])(-?\d{1,2}\.\d+),\s*\+?(-?\d{1,3}\.\d+)"),
+)
+
+SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS flats (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    bhk REAL,
+    society TEXT,
+    area TEXT,
+    price_lakh REAL,
+    carpet_sqft INTEGER,
+    full_build_sqft INTEGER,
+    floor TEXT,
+    source TEXT,
+    contact TEXT,
+    maps_link TEXT,
+    lat REAL,
+    lng REAL,
+    status TEXT NOT NULL DEFAULT 'New' CHECK (status IN {STATUSES!r}),
+    last_update TEXT NOT NULL,
+    photo_dir TEXT
+);
+-- The timeline. A row with a due date is a follow-up (body = what to do); without one it's a plain note.
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY,
+    flat_id INTEGER NOT NULL REFERENCES flats(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    body TEXT NOT NULL,
+    due TEXT,
+    state TEXT CHECK (state IN ('open', 'done', 'cancelled')),
+    closed_at TEXT,
+    reminder_id TEXT  -- the matching Apple Reminders item; NULL until synced, and again once deleted
+);
+"""
+# Columns added after the first version; init() adds them to databases created before them.
+ADDED_COLUMNS = {
+    "flats": {"society": "TEXT", "photo_dir": "TEXT", "full_build_sqft": "INTEGER"},
+    "notes": {
+        "due": "TEXT",
+        "state": "TEXT CHECK (state IN ('open', 'done', 'cancelled'))",
+        "closed_at": "TEXT",
+        "reminder_id": "TEXT",
+    },
+}
+
+
+class FlatPatch(BaseModel):
+    """Editable lead fields. On PATCH only the fields the client sent are written."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    name: str | None = Field(None, min_length=1)  # the unit, e.g. "B-702"
+    bhk: float | None = None
+    society: str | None = None
+    area: str | None = None
+    price_lakh: float | None = None  # lakhs, because that's how Ahmedabad listings quote
+    carpet_sqft: int | None = None
+    full_build_sqft: int | None = None  # super built-up; the market rate per sq ft is quoted on this
+    floor: str | None = None  # free text such as "7 of 12"
+    source: str | None = None
+    contact: str | None = None
+    maps_link: str | None = None
+    lat: float | None = Field(None, ge=-90, le=90)
+    lng: float | None = Field(None, ge=-180, le=180)
+    status: Literal[STATUSES] | None = None
+
+
+class FlatCreate(FlatPatch):
+    """A new lead needs at least a name; everything else can come later."""
+
+    name: str = Field(min_length=1)
+
+
+class NoteIn(BaseModel):
+    """One timeline entry: a note, or a follow-up when it has a due date."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    body: str = Field(min_length=1)
+    due: date | None = None
+
+
+class NotePatch(BaseModel):
+    """Close a follow-up as done or cancelled, or reopen one closed by mistake."""
+
+    state: Literal["open", "done", "cancelled"]
+
+
+def now() -> str:
+    """Local wall-clock time, ISO to the second. Single user, single machine, so no UTC."""
+    return datetime.now().isoformat(timespec="seconds")
+
+
+@contextmanager
+def db():
+    """Yield a connection that commits on success, rolls back on error, and always closes."""
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys = ON")
+    try:
+        with con:
+            yield con
+    finally:
+        con.close()
+
+
+def init() -> None:
+    """Create or upgrade the database, then line every flat's photo folder up with its fields."""
+    PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
+    with db() as con:
+        con.executescript(SCHEMA)
+        for table, columns in ADDED_COLUMNS.items():
+            have = {row["name"] for row in con.execute(f"PRAGMA table_info({table})")}
+            for col, decl in columns.items():
+                if col not in have:
+                    con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        migrate_follow_ups(con)
+        # Migrates old photos/<id> folders and re-files everything after a PRICE_BANDS edit.
+        for row in con.execute("SELECT * FROM flats").fetchall():
+            try:
+                sync_photo_dir(con, dict(row))
+            except OSError as exc:  # one stuck folder shouldn't stop the app from starting
+                print(f"Couldn't move photos for flat {row['id']}: {exc}")
+        # Open follow-ups made before the Reminders sync existed (or just migrated) get their reminder now.
+        for row in con.execute("SELECT id FROM notes WHERE state = 'open' AND reminder_id IS NULL").fetchall():
+            try:
+                sync_reminder(con, row["id"])
+            except HTTPException as exc:  # Reminders saying no shouldn't stop the app from starting either
+                print(f"Couldn't add follow-up {row['id']} to Reminders: {exc.detail}")
+
+
+def migrate_follow_ups(con: sqlite3.Connection) -> None:
+    """Older databases kept one follow-up as two columns on flats. Move each into the timeline, then drop them."""
+    have = {row["name"] for row in con.execute("PRAGMA table_info(flats)")}
+    if "next_follow_up" not in have:
+        return
+    label = "NULLIF(follow_up_label, '')" if "follow_up_label" in have else "NULL"  # the label came in a later version
+    con.execute(
+        "INSERT INTO notes (flat_id, created_at, body, due, state) "
+        f"SELECT id, last_update, COALESCE({label}, 'Follow up'), next_follow_up, 'open' "
+        "FROM flats WHERE next_follow_up IS NOT NULL"
+    )
+    for col in ("next_follow_up", "follow_up_label"):
+        if col in have:
+            con.execute(f"ALTER TABLE flats DROP COLUMN {col}")
+
+
+def fetch_flat(con: sqlite3.Connection, flat_id: int) -> dict:
+    """Load one flat row as a dict, or raise 404."""
+    row = con.execute("SELECT * FROM flats WHERE id = ?", (flat_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Flat not found")
+    return dict(row)
+
+
+def add_note(con: sqlite3.Connection, flat_id: int, body: str, due: str | None = None) -> int:
+    """Append a timeline entry (an open follow-up if it has a due date), bump the flat's last_update, return its id."""
+    ts = now()
+    note_id = con.execute(
+        "INSERT INTO notes (flat_id, created_at, body, due, state) VALUES (?, ?, ?, ?, ?)",
+        (flat_id, ts, body, due, "open" if due else None),
+    ).lastrowid
+    con.execute("UPDATE flats SET last_update = ? WHERE id = ?", (ts, flat_id))
+    return note_id
+
+
+def attach_timeline(flat: dict, notes: list[dict]) -> dict:
+    """Add the timeline, plus the earliest open follow-up as next_follow_up/follow_up_label for sorting and display."""
+    flat["notes"] = notes
+    open_ups = sorted((n for n in notes if n["state"] == "open"), key=lambda n: n["due"])
+    flat["next_follow_up"] = open_ups[0]["due"] if open_ups else None
+    flat["follow_up_label"] = open_ups[0]["body"] if open_ups else None
+    flat["open_follow_ups"] = len(open_ups)
+    return flat
+
+
+def price_band(lakh: float | None) -> str:
+    """Folder name for a price, e.g. 57 -> "55-60 L". Lower bound inclusive."""
+    if lakh is None:
+        return "No price"
+    return next(label for limit, label in PRICE_BANDS if lakh < limit)
+
+
+def folder_name(value: str | None, fallback: str) -> str:
+    """Make a field safe as a single folder name: no separators or control chars, no leading dot."""
+    text = re.sub(r"[/:\\\x00-\x1f]", "-", (value or "").strip()).lstrip(".").strip()
+    return text[:80] or fallback  # 80 chars keeps even Gujarati names under APFS's 255-byte limit
+
+
+def photo_rel_path(flat: dict) -> str:
+    """Where a flat's photos belong, relative to PHOTOS_DIR. The #id keeps same-named flats apart."""
+    return "/".join((
+        folder_name(flat["source"], "No source"),
+        price_band(flat["price_lakh"]),
+        folder_name(flat["area"], "No area"),
+        folder_name(flat["society"], "No society"),
+        f"{folder_name(flat['name'], 'Unnamed')} #{flat['id']}",
+    ))
+
+
+def prune_empty_parents(folder: Path) -> None:
+    """Remove folders a move left empty, walking up to (not including) PHOTOS_DIR."""
+    while folder != PHOTOS_DIR and PHOTOS_DIR in folder.parents and folder.is_dir():
+        if any(p.name != ".DS_Store" for p in folder.iterdir()):  # Finder drops .DS_Store in viewed folders
+            return
+        (folder / ".DS_Store").unlink(missing_ok=True)
+        folder.rmdir()
+        folder = folder.parent
+
+
+def sync_photo_dir(con: sqlite3.Connection, flat: dict) -> None:
+    """Move a flat's photo folder to match its current fields, then record the new path.
+
+    Callers run this inside the transaction that changed the fields: the move happens
+    before the path is written, so a failed move raises and rolls the whole edit back.
+    """
+    target = photo_rel_path(flat)
+    current = flat["photo_dir"] or str(flat["id"])  # flats from before this layout used photos/<id>
+    src, dst = PHOTOS_DIR / current, PHOTOS_DIR / target
+    if current != target and src.is_dir():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        # samefile is true for a case-only rename ("bopal" -> "Bopal") on macOS's case-insensitive disk.
+        if dst.exists() and not src.samefile(dst):
+            dst.rmdir()  # an empty leftover; raises if it holds files, so nothing is overwritten
+        shutil.move(src, dst)  # shutil handles the case-only rename too
+        prune_empty_parents(src.parent)
+    dst.mkdir(parents=True, exist_ok=True)
+    if flat["photo_dir"] != target:
+        con.execute("UPDATE flats SET photo_dir = ? WHERE id = ?", (target, flat["id"]))
+
+
+# Runs under `osascript -l JavaScript` (JXA). JS dates sidestep AppleScript's locale-dependent date parsing,
+# and values arrive as argv rather than spliced into source, so quotes in a note can't break the script.
+# argv: action (upsert | complete | delete), list name, reminder id ('' for none), title, notes, due (YYYY-MM-DD).
+# Prints the reminder's id, or nothing once it's gone.
+REMINDER_JXA = """
+function addDays(t, n) { const x = new Date(t); x.setDate(x.getDate() + n); return x; }
+
+function run([action, listName, id, title, notes, due]) {
+  const app = Application('Reminders');
+  let r = null;
+  if (id) {
+    r = app.reminders.byId(id);
+    try { r.id(); } catch (e) { r = null; }  // deleted by hand in Reminders
+  }
+  if (action === 'delete') { if (r) app.delete(r); return ''; }
+  if (action === 'complete') { if (r) r.completed = true; return r ? id : ''; }
+
+  const [y, m, d] = due.split('-').map(Number);
+  if (!r) {
+    let list = app.lists.byName(listName);
+    try { list.id(); } catch (e) { list = app.List({name: listName}); app.lists.push(list); }
+    r = app.Reminder({name: title, body: notes});
+    list.reminders.push(r);
+    r.alldayDueDate = new Date(y, m - 1, d);
+    return r.id();
+  }
+  r.name = title;
+  r.body = notes;
+  r.completed = false;  // one-way: the follow-up is open, so the reminder is too
+  const old = r.dueDate();
+  // Scripting reports an allday date even for timed reminders, so a time shows only as a non-midnight due.
+  // ponytail: a time set by hand to exactly 00:00 reads as all-day and is dropped on the next sync.
+  if (old && (old.getHours() || old.getMinutes())) {
+    // A time was added by hand in Reminders: move the day only. The alert follows, since setting due sets remind-me too.
+    const days = Math.round((Date.UTC(y, m - 1, d) - Date.UTC(old.getFullYear(), old.getMonth(), old.getDate())) / 864e5);
+    if (days) r.dueDate = addDays(old, days);
+  } else {
+    r.alldayDueDate = new Date(y, m - 1, d);
+  }
+  return r.id();
+}
+"""
+
+
+def call_reminders(*args: str) -> str:
+    """Run REMINDER_JXA with args and return what it prints.
+
+    Any failure raises a 502. Callers sit inside a db() transaction, so the edit rolls back and
+    the page shows the error: a follow-up is never saved without its reminder.
+    """
+    try:
+        result = subprocess.run(
+            ["osascript", "-l", "JavaScript", "-e", REMINDER_JXA, *args],
+            capture_output=True, text=True, timeout=60, check=True,
+        )
+    except subprocess.CalledProcessError as exc:  # e.g. "Not authorized to send Apple events to Reminders"
+        raise HTTPException(502, f"Reminders sync failed, nothing was saved: {exc.stderr.strip()}")
+    except subprocess.TimeoutExpired:  # the first run waits on macOS's "allow access to Reminders" prompt
+        raise HTTPException(502, "Reminders didn't answer within 60 s, nothing was saved. Look for a permission prompt.")
+    return result.stdout.strip()
+
+
+def sync_reminder(con: sqlite3.Connection, note_id: int) -> None:
+    """Mirror one follow-up into Apple Reminders: open is created or updated, done is ticked off, cancelled is deleted.
+
+    One-way, the app is the source of truth. Runs inside the caller's transaction, so a failed sync rolls the edit back.
+    """
+    if REMINDERS_LIST is None:
+        return
+    note = con.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+    if note["due"] is None:  # a plain note, not a follow-up
+        return
+    if note["state"] == "open":
+        flat = fetch_flat(con, note["flat_id"])
+        title = f"{' '.join(note['body'].split())} ({', '.join(filter(None, (flat['name'], flat['society'])))})"
+        details = (flat["contact"] and f"Contact: {flat['contact']}", flat["area"], f"{APP_URL}/#/flat/{flat['id']}")
+        reminder_id = call_reminders(
+            "upsert", REMINDERS_LIST, note["reminder_id"] or "", title, "\n".join(filter(None, details)), note["due"]
+        )
+    elif note["reminder_id"]:
+        action = "complete" if note["state"] == "done" else "delete"
+        reminder_id = call_reminders(action, REMINDERS_LIST, note["reminder_id"])
+    else:
+        return
+    con.execute("UPDATE notes SET reminder_id = ? WHERE id = ?", (reminder_id or None, note_id))
+
+
+def media_urls(photo_dir: str) -> list[str]:
+    """URLs of the photos and videos in a flat's folder, sorted by file name."""
+    # Skip dotfiles: macOS writes ._IMG.jpg companions on exFAT external drives.
+    names = sorted(
+        p.name for p in (PHOTOS_DIR / photo_dir).glob("*")
+        if p.suffix.lower() in PHOTO_EXTS | VIDEO_EXTS and not p.name.startswith(".")
+    )
+    return [f"/photos/{quote(photo_dir)}/{quote(n)}" for n in names]
+
+
+def parse_coords(text: str) -> tuple[float, float] | None:
+    """Pull (lat, lng) out of a full Google Maps URL or a pasted "lat, lng" pair."""
+    text = unquote(text)  # ?q=23.02%2C72.57 encodes the comma
+    for pattern in COORD_PATTERNS:
+        for m in pattern.finditer(text):
+            lat, lng = float(m[1]), float(m[2])
+            if -90 <= lat <= 90 and -180 <= lng <= 180:
+                return lat, lng
+    return None
+
+
+def resolve_maps_link(text: str) -> tuple[float, float] | None:
+    """Coordinates for a pasted Maps link, following a short link's redirects if needed."""
+    coords = parse_coords(text)
+    if coords or urlparse(text.strip()).hostname not in SHORT_LINK_HOSTS:
+        return coords
+    # Short links 302 to the full /maps/place/... URL; we only need the final URL, not the body.
+    req = urllib.request.Request(text.strip(), headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return parse_coords(resp.geturl())
+
+
+app = FastAPI(title="Flat tracker")
+# check_dir=False so importing this module (e.g. from the tests) doesn't need the data folder.
+app.mount("/photos", StaticFiles(directory=PHOTOS_DIR, check_dir=False), name="photos")
+
+
+@app.exception_handler(OSError)
+def file_error(request, exc: OSError):
+    """Show filesystem failures (say, a blocked folder move) in the UI instead of a bare 500."""
+    return JSONResponse({"detail": f"File error, nothing was saved: {exc}"}, status_code=500)
+
+
+@app.get("/")
+def index():
+    """Serve the single-page UI."""
+    return FileResponse(HERE / "index.html")
+
+
+@app.get("/api/flats")
+def list_flats():
+    """All flats with their timelines (newest first) and media, soonest open follow-up first, none open last."""
+    with db() as con:
+        flats = [dict(r) for r in con.execute("SELECT * FROM flats")]
+        notes = con.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
+    by_flat = defaultdict(list)
+    for n in notes:
+        by_flat[n["flat_id"]].append(dict(n))
+    flats = [attach_timeline(flat, by_flat[flat["id"]]) for flat in flats]
+    for flat in flats:  # the map's hover card shows them; ponytail: one folder listing per flat, fine for hundreds
+        flat["photos"] = media_urls(flat["photo_dir"])
+    # Sorted here, not in SQL, because the next follow-up is derived from the timeline.
+    flats.sort(key=lambda f: (f["next_follow_up"] is None, f["next_follow_up"] or "", f["id"]))
+    return flats
+
+
+@app.post("/api/flats", status_code=201)
+def create_flat(flat: FlatCreate):
+    """Add a lead and create its photo folder so it's ready to drop photos into."""
+    fields = flat.model_dump(mode="json", exclude_none=True)  # unset status falls to the DB default
+    fields["last_update"] = now()
+    # Column names come from FlatCreate's declared fields, never raw input, so the f-string is safe.
+    sql = f"INSERT INTO flats ({', '.join(fields)}) VALUES ({', '.join('?' * len(fields))})"
+    with db() as con:
+        flat_id = con.execute(sql, list(fields.values())).lastrowid
+        sync_photo_dir(con, fetch_flat(con, flat_id))
+    return get_flat(flat_id)
+
+
+@app.get("/api/flats/{flat_id}")
+def get_flat(flat_id: int):
+    """One flat with its timeline (newest first), next open follow-up, and photo/video URLs."""
+    with db() as con:
+        flat = fetch_flat(con, flat_id)
+        notes = con.execute("SELECT * FROM notes WHERE flat_id = ? ORDER BY id DESC", (flat_id,))
+        attach_timeline(flat, [dict(n) for n in notes])
+    flat["photos_dir"] = str(PHOTOS_DIR / flat["photo_dir"])
+    flat["photos"] = media_urls(flat["photo_dir"])
+    return flat
+
+
+@app.patch("/api/flats/{flat_id}")
+def update_flat(flat_id: int, patch: FlatPatch):
+    """Update the sent fields, re-file the photo folder, and log a status change on the timeline."""
+    fields = patch.model_dump(mode="json", exclude_unset=True)
+    with db() as con:
+        old = fetch_flat(con, flat_id)
+        if fields:
+            fields["last_update"] = now()
+            # Keys are FlatPatch's declared fields (pydantic drops unknown keys), so the f-string is safe.
+            sets = ", ".join(f"{col} = ?" for col in fields)
+            con.execute(f"UPDATE flats SET {sets} WHERE id = ?", [*fields.values(), flat_id])
+            # Reminders before photos: a refused sync then rolls back with nothing moved on disk.
+            if any(k in fields and fields[k] != old[k] for k in REMINDER_FIELDS):
+                for row in con.execute("SELECT id FROM notes WHERE flat_id = ? AND state = 'open'", (flat_id,)).fetchall():
+                    sync_reminder(con, row["id"])
+            sync_photo_dir(con, fetch_flat(con, flat_id))
+        if fields.get("status", old["status"]) != old["status"]:
+            add_note(con, flat_id, f"Status: {old['status']} → {fields['status']}")
+    return get_flat(flat_id)
+
+
+@app.post("/api/flats/{flat_id}/notes")
+def create_note(flat_id: int, note: NoteIn):
+    """Add a note, or a follow-up when a due date is given, to a flat's timeline."""
+    with db() as con:
+        fetch_flat(con, flat_id)  # 404 for unknown flats instead of an FK error
+        note_id = add_note(con, flat_id, note.body, note.due and note.due.isoformat())
+        sync_reminder(con, note_id)
+    return get_flat(flat_id)
+
+
+@app.patch("/api/notes/{note_id}")
+def update_note(note_id: int, patch: NotePatch):
+    """Close a follow-up as done/cancelled, or reopen it. It stays on the timeline either way."""
+    with db() as con:
+        row = con.execute("SELECT flat_id, due FROM notes WHERE id = ?", (note_id,)).fetchone()
+        if row is None or row["due"] is None:  # plain notes have no state to change
+            raise HTTPException(404, "Follow-up not found")
+        ts = now()
+        con.execute(
+            "UPDATE notes SET state = ?, closed_at = ? WHERE id = ?",
+            (patch.state, None if patch.state == "open" else ts, note_id),
+        )
+        con.execute("UPDATE flats SET last_update = ? WHERE id = ?", (ts, row["flat_id"]))
+        sync_reminder(con, note_id)  # reopening a cancelled one makes a fresh reminder, since the old was deleted
+    return get_flat(row["flat_id"])
+
+
+@app.post("/api/flats/{flat_id}/open-folder")
+def open_folder(flat_id: int):
+    """Open the flat's photo folder in Finder so photos can be dragged in."""
+    with db() as con:
+        folder = PHOTOS_DIR / fetch_flat(con, flat_id)["photo_dir"]
+    folder.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", str(folder)], check=False)
+    return {"path": str(folder)}
+
+
+@app.get("/api/resolve-maps-link")
+def resolve(link: str):
+    """Turn a pasted Maps link into coordinates for the editor form."""
+    try:
+        coords = resolve_maps_link(link)
+    except OSError as exc:  # URLError, HTTPError and timeouts all subclass OSError
+        raise HTTPException(502, f"Couldn't expand the short link: {exc}")
+    if coords is None:
+        raise HTTPException(422, "No coordinates in that link. Save, then click the map on the flat page.")
+    return {"lat": coords[0], "lng": coords[1]}
+
+
+if __name__ == "__main__":
+    init()
+    print(f"Data folder: {DATA_DIR}")
+    uvicorn.run(app, host="127.0.0.1", port=PORT)  # localhost only, never the LAN
