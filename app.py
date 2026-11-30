@@ -44,7 +44,7 @@ REMINDER_FIELDS = ("name", "society", "area", "contact")
 
 STATUSES = ("New", "Visited", "Shortlisted", "Rejected")
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}  # what Firefox renders; HEIC is not one
-VIDEO_EXTS = {".mp4", ".m4v", ".webm", ".mov"}  # played inline; keep in sync with VIDEO_RE in index.html
+VIDEO_EXTS = {".mp4", ".m4v", ".webm", ".mov"}  # played in the UI's viewer; keep in sync with VIDEO_RE in index.html
 # Short links carry no coordinates, so these are the only hosts we fetch to expand.
 SHORT_LINK_HOSTS = {"maps.app.goo.gl", "goo.gl"}
 # (upper bound in lakhs, exclusive; folder name). Keep in sync with the price bins in

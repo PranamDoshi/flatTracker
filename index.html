@@ -62,6 +62,21 @@
   .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
   .gallery img, .gallery video { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 4px; }
   .gallery video { background: #000; }
+  /* Tiles are links to the file: a click opens the viewer, cmd-click still opens a new tab. Videos get a play badge. */
+  .gallery a { position: relative; display: block; }
+  .gallery a.video::after { content: '▶'; position: absolute; inset: 0; display: grid; place-items: center;
+    color: #fff; font-size: 28px; text-shadow: 0 1px 6px rgba(0, 0, 0, .7); pointer-events: none; }
+  /* Media viewer: one photo or video as large as the window allows, with room left for the arrows either side. */
+  #viewer { width: fit-content; padding: 0; border: 0; background: transparent; outline: none; }  /* outline: it takes focus itself on open */
+  #viewer::backdrop { background: rgba(0, 0, 0, .88); }
+  #viewer .stage img, #viewer .stage video { display: block; max-width: calc(100vw - 160px); max-height: calc(100vh - 100px); }
+  #viewer button { position: fixed; border: 0; border-radius: 50%; width: 52px; height: 52px; padding: 0;
+    background: rgba(255, 255, 255, .15); color: #fff; font-size: 34px; line-height: 1; cursor: pointer; }
+  #viewer button:hover, #viewer button:focus-visible { background: rgba(255, 255, 255, .3); }
+  #viewer .prev { left: 20px; top: calc(50% - 26px); }
+  #viewer .next { right: 20px; top: calc(50% - 26px); }
+  #viewer .close { right: 20px; top: 20px; font-size: 28px; }
+  #viewer .count { position: fixed; left: 0; right: 0; bottom: 18px; text-align: center; color: #ddd; }
   #note-form { display: flex; gap: 8px; max-width: 760px; align-items: flex-start; }
   #note-form textarea { flex: 1; }
   #note-form label { display: flex; flex-direction: column; font-size: 12px; color: #666; }
@@ -117,6 +132,15 @@
   <datalist id="list-society"></datalist><datalist id="list-area"></datalist><datalist id="list-source"></datalist>
 </dialog>
 
+<!-- tabindex lets the dialog take focus itself on open (see the tile click handler) -->
+<dialog id="viewer" aria-label="Photo and video viewer" tabindex="-1">
+  <div class="stage"></div>
+  <button type="button" class="prev" aria-label="Previous">‹</button>
+  <button type="button" class="next" aria-label="Next">›</button>
+  <button type="button" class="close" aria-label="Close">×</button>
+  <span class="count"></span>
+</dialog>
+
 <script>
 const STATUSES = ['New', 'Visited', 'Shortlisted', 'Rejected'];
 const STATUS_COLORS = {New: '#2b7bd6', Visited: '#e08a1e', Shortlisted: '#2f9e44', Rejected: '#868e96'};
@@ -153,6 +177,8 @@ const view = document.getElementById('view');
 const dialog = document.getElementById('editor');
 const form = document.getElementById('flat-form');
 const pinMsg = document.getElementById('pin-msg');
+const viewer = document.getElementById('viewer');
+const stage = viewer.querySelector('.stage');
 const menuHandlers = {};            // hover menu name -> function called with the picked value
 let filter = 'active';              // header "Show" choice
 let activeMap = null;               // Leaflet map of the current view, torn down on navigation
@@ -160,8 +186,10 @@ let colorBy = 'status';             // map colouring; kept across visits to the 
 let editingId = null;               // null while adding a new lead
 let pinLookup = Promise.resolve();  // in-flight Maps link lookup; Save waits for it
 let card = null;                    // the map's hover card element, while the map is shown
-let cardGroup = null;               // the building the card is showing, so re-hovering doesn't restart a video
+let cardGroup = null;               // the building the card is showing, so re-hovering doesn't rebuild it
 let hideTimer = 0;                  // pending card close
+let viewerItems = [];               // file URLs of the gallery the viewer was opened from
+let viewerIndex = 0;                // which of them the viewer is showing
 
 /** Call the API with an optional JSON body; throw the server's error detail on failure. */
 async function api(path, method = 'GET', body) {
@@ -194,10 +222,44 @@ const place = (f) => [f.society, f.area].filter(Boolean).join(', ');
 /** "2026-12-05: Call broker" for the earliest open follow-up (the API derives both fields from the timeline). */
 const followUp = (f) => [f.next_follow_up, f.follow_up_label].filter(Boolean).join(': ');
 
-/** One gallery tile, shared by the flat page and the map card: videos play in place, photos open full size in a new tab. */
+/** One gallery tile, shared by the flat page and the map card: a link to the file that opens the viewer.
+ *  Videos show a still frame here and only play in the viewer. */
 const mediaTile = (src) => VIDEO_RE.test(src)
-  ? `<video src="${esc(src)}" controls preload="metadata"></video>`
-  : `<a href="${esc(src)}" target="_blank"><img src="${esc(src)}" loading="lazy" alt=""></a>`;
+  ? `<a href="${esc(src)}" class="video"><video src="${esc(src)}" preload="metadata" muted></video></a>`
+  : `<a href="${esc(src)}"><img src="${esc(src)}" loading="lazy" alt=""></a>`;
+
+/** Show item i of the open gallery, wrapping at either end. Replacing the element stops a playing video. */
+function showMedia(i) {
+  viewerIndex = (i + viewerItems.length) % viewerItems.length;
+  const src = viewerItems[viewerIndex];
+  stage.innerHTML = VIDEO_RE.test(src) ? `<video src="${esc(src)}" controls autoplay></video>` : `<img src="${esc(src)}" alt="">`;
+  viewer.querySelector('.count').textContent = `${viewerIndex + 1} / ${viewerItems.length}`;
+  for (const b of viewer.querySelectorAll('.prev, .next')) b.hidden = viewerItems.length < 2;
+}
+
+/** Open a clicked gallery tile in the viewer. Cmd/ctrl/shift-click falls through to the link, i.e. a new tab. */
+document.addEventListener('click', (e) => {
+  const tile = e.target.closest('.gallery a');
+  if (!tile || e.metaKey || e.ctrlKey || e.shiftKey) return;
+  e.preventDefault();
+  const tiles = [...tile.closest('.gallery').querySelectorAll('a')];  // step through this flat's gallery only
+  viewerItems = tiles.map((a) => a.getAttribute('href'));
+  showMedia(tiles.indexOf(tile));
+  viewer.showModal();
+  viewer.focus();  // showModal focuses the ‹ button, which then looks pressed; Chrome ignores autofocus on the dialog
+});
+viewer.querySelector('.prev').onclick = () => showMedia(viewerIndex - 1);
+viewer.querySelector('.next').onclick = () => showMedia(viewerIndex + 1);
+viewer.querySelector('.close').onclick = () => viewer.close();
+viewer.onclick = (e) => { if (e.target === viewer) viewer.close(); };  // only the backdrop hits the dialog itself
+viewer.addEventListener('close', () => { stage.innerHTML = ''; });   // Esc closes natively; this stops the video
+/** Arrow keys step through the gallery. Listening on document catches them wherever focus is, even on a video,
+ *  which would otherwise seek. The step replaces that video, so a seek it still gets lands on a detached element. */
+document.addEventListener('keydown', (e) => {
+  if (!viewer.open || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+  e.preventDefault();
+  showMedia(viewerIndex + (e.key === 'ArrowLeft' ? -1 : 1));
+}, true);
 
 /** One label/value row for the flat page; empty values are skipped. */
 const fact = (label, value) => value == null || value === '' ? '' : `<dt>${label}</dt><dd>${esc(value)}</dd>`;
@@ -331,7 +393,7 @@ function cardHtml(group) {
 /** Show one building's card beside its icon, on the side with more room, so it never covers the icon itself. */
 function showCard(group, marker) {
   clearTimeout(hideTimer);
-  if (cardGroup === group) return;  // still the same building: keep it as is, a video may be playing
+  if (cardGroup === group) return;  // still the same building: keep it as is, scroll position included
   cardGroup = group;
   const {x} = activeMap.latLngToContainerPoint(marker.getLatLng());
   const mapWidth = activeMap.getSize().x;
@@ -346,7 +408,7 @@ function showCard(group, marker) {
   card.classList.add('open');
 }
 
-/** Close the card and drop its content, which also stops a playing video. */
+/** Close the card and drop its content. */
 function hideCard() {
   clearTimeout(hideTimer);
   card.classList.remove('open');
