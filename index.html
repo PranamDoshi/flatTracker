@@ -92,6 +92,9 @@
   .timeline li.fu.cancelled .body { text-decoration: line-through; }
   .tag { font-size: 12px; padding: 0 6px; border-radius: 8px; background: #eef4ff; margin: 0 4px; }
   .overdue > .tag { background: #ffe3e3; color: #c92a2a; }
+  .tag.warn { display: inline-block; padding: 1px 6px; margin: 0 4px 0 0; background: #fff3bf; color: #8c5000; border: 1px solid #ffd43b; }
+  .tag.warn:last-child { margin-right: 0; }
+  .table-summary { margin: 0 0 8px; }
   .timeline button { font-size: 12px; padding: 0 6px; }
   /* visible overflow so the status menu can open past the dialog's edge instead of scrolling inside it */
   dialog { border: 1px solid #ccc; border-radius: 8px; width: min(560px, 92vw); overflow: visible; }
@@ -362,24 +365,53 @@ async function render() {
   }
 }
 
+/** Warning tags for follow-up rows missing broker contact, a Google Maps link, or map coordinates. */
+function missingMarkers(f) {
+  const tags = [];
+  if (!f.contact?.trim()) tags.push(['No contact', 'Broker contact is missing']);
+  if (!f.maps_link?.trim()) {
+    tags.push(['No Maps link', f.lat == null ? 'Google Maps link and map pin are missing (won’t show on map view)' : 'Google Maps link is missing (pin is set for map view)']);
+  } else if (f.lat == null) {
+    tags.push(['No map pin', 'Maps link has no coordinates (won’t show on map view)']);
+  }
+  return tags;
+}
+
 /** Follow-up table: soonest due first (the API sorts), overdue rows in red. */
 async function renderTable() {
   const flats = (await api('/api/flats')).filter(matchesFilter);
   if (!flats.length) { view.innerHTML = '<p>No leads match this filter. Use "+ Add lead" to add one.</p>'; return; }
   const now = today();
-  const rows = flats.map((f) => `
+  let missingContacts = 0, missingMaps = 0, missingPins = 0;
+  const rows = flats.map((f) => {
+    const markers = missingMarkers(f);
+    for (const [label] of markers) {
+      if (label === 'No contact') missingContacts++;
+      else if (label === 'No Maps link') missingMaps++;
+      else if (label === 'No map pin') missingPins++;
+    }
+    const badges = markers.map(([label, title]) => `<span class="tag warn" title="${esc(title)}">${esc(label)}</span>`).join('');
+    return `
     <tr class="${f.next_follow_up && f.next_follow_up < now ? 'overdue' : ''}">
       <td>${esc(f.next_follow_up)}</td>
       <td>${esc(f.follow_up_label)}${f.open_follow_ups > 1 ? ` <span class="hint">+${f.open_follow_ups - 1} more</span>` : ''}</td>
       <td><a href="#/flat/${f.id}">${esc(f.name)}</a></td>
+      <td>${badges}</td>
       <td>${esc(f.society)}</td><td>${esc(f.area)}</td>
       <td>${esc(f.bhk)}</td><td>${fmtPrice(f.price_lakh)}</td>
       <td>${esc(f.carpet_sqft)}</td><td>${esc(f.full_build_sqft)}</td><td>${esc(f.floor)}</td>
       <td><span class="badge" style="background:${STATUS_COLORS[f.status]}">${f.status}</span></td>
       <td>${esc(f.source)}</td><td>${esc(f.contact)}</td><td>${f.last_update.slice(0, 10)}</td>
-    </tr>`).join('');
-  view.innerHTML = `<table>
-    <thead><tr><th>Follow-up</th><th>To do</th><th>Flat</th><th>Society</th><th>Area</th><th>BHK</th><th>Price</th>
+    </tr>`;
+  }).join('');
+  const summaryParts = [
+    missingContacts && `${missingContacts} missing broker contact`,
+    missingMaps && `${missingMaps} missing Google Maps link`,
+    missingPins && `${missingPins} missing map pin`,
+  ].filter(Boolean);
+  const summary = summaryParts.length ? `<p class="hint table-summary">${summaryParts.join(' · ')}</p>` : '';
+  view.innerHTML = `${summary}<table>
+    <thead><tr><th>Follow-up</th><th>To do</th><th>Flat</th><th>Missing</th><th>Society</th><th>Area</th><th>BHK</th><th>Price</th>
       <th>Carpet sq ft</th><th>Full build sq ft</th><th>Floor</th><th>Status</th><th>Source</th><th>Contact</th><th>Updated</th></tr></thead>
     <tbody>${rows}</tbody></table>`;
 }
