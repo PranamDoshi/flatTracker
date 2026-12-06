@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- Flat tracker UI: one page, hash-routed views (#/ table, #/map, #/flat/<id>) over the /api endpoints in app.py. -->
+<!-- Flat tracker UI: one page, hash-routed views (#/ flats, #/follow-ups, #/map, #/flat/<id>) over the /api endpoints in app.py. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -11,7 +11,10 @@
   body { font: 14px/1.45 system-ui, sans-serif; margin: 0; color: #222; }
   header { display: flex; gap: 14px; align-items: center; padding: 10px 16px; background: #f4f4f5; border-bottom: 1px solid #ddd; position: sticky; top: 0; z-index: 1001; }
   header a { font-weight: 600; text-decoration: none; color: #1f4e8c; }
-  header .spacer { flex: 1; }
+  header nav { display: flex; gap: 4px; }
+  header nav a { padding: 4px 10px; border-radius: 6px; }
+  header nav a.on { background: #dbe7fb; color: #0a366c; }
+  .spacer { flex: 1; }
   main { padding: 16px; }
   table { border-collapse: collapse; width: 100%; }
   th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #eee; white-space: nowrap; }
@@ -28,14 +31,17 @@
   .menu-current { min-width: 9em; text-align: left; }
   .menu-list { display: none; position: absolute; top: 100%; left: 0; z-index: 1100; min-width: 100%; padding: 4px 0;
     background: #fff; border: 1px solid #ccc; border-radius: 6px; box-shadow: 0 4px 12px rgba(0, 0, 0, .15); }
-  header .menu-list { left: auto; right: 0; }  /* header menus sit near the right edge */
   .menu:hover .menu-list { display: block; }
   .menu:has(:focus-visible) .menu-list { display: block; }  /* own rule: a browser without :has() drops only this one */
   .menu.picked .menu-list { display: none; }  /* closes on pick even while the mouse is still over it */
   .menu-list button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 5px 12px; white-space: nowrap; font: inherit; cursor: pointer; }
   .menu-list button:hover, .menu-list button:focus-visible { background: #eef4ff; }
   .menu-list button.on { font-weight: 600; }
-  .map-full { height: calc(100vh - 120px); }
+  /* Map page: the body fills the window and the map takes whatever height the filter rows leave it. */
+  body.fill { height: 100vh; display: flex; flex-direction: column; }
+  body.fill main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  body.fill .map-wrap { flex: 1; min-height: 320px; }
+  .map-full { position: absolute; inset: 0; }
   .map-mini { height: 280px; max-width: 760px; }
   .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin: 0 0 12px; }
   .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
@@ -43,7 +49,7 @@
   .pin .dot { width: 14px; height: 14px; margin: 0; }
   /* Map hover card: one at a time, full map height, beside the hovered icon (left/right/width set in JS).
      A sibling of the map, not inside it, so scrolling it never zooms the map. */
-  .map-wrap { position: relative; }
+  .map-wrap { position: relative; z-index: 0; }  /* own stacking context: Leaflet's z-indexes stay under the filter panels */
   .card { position: absolute; top: 8px; bottom: 8px; z-index: 1000; display: none; flex-direction: column; gap: 8px; padding: 12px; box-sizing: border-box;
     background: #fff; border-radius: 8px; box-shadow: 0 4px 16px rgba(0, 0, 0, .3); }
   .card.open { display: flex; }
@@ -98,7 +104,6 @@
   .overdue > .tag { background: #ffe3e3; color: #c92a2a; }
   .tag.warn { display: inline-block; padding: 1px 6px; margin: 0 4px 0 0; background: #fff3bf; color: #8c5000; border: 1px solid #ffd43b; }
   .tag.warn:last-child { margin-right: 0; }
-  .table-summary { margin: 0 0 8px; }
   .timeline button { font-size: 12px; padding: 0 6px; }
   /* visible overflow so the status menu can open past the dialog's edge instead of scrolling inside it */
   dialog { border: 1px solid #ccc; border-radius: 8px; width: min(560px, 92vw); overflow: visible; }
@@ -108,18 +113,72 @@
   #import-form { display: grid; gap: 10px; }
   #import-form p { margin: 0; }
   #import-form input { width: 100%; box-sizing: border-box; }
+  /* Filter bar: one row of click-to-open dropdowns. Panels float over the page, so they never push the map down. */
+  .filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 0 8px; }
+  .filters input[type=search] { width: 150px; padding: 3px 8px; font: inherit; }
+  .dd { position: relative; }
+  .dd > summary { list-style: none; cursor: pointer; padding: 3px 8px; border: 1px solid #ccc; border-radius: 6px; background: #fff; white-space: nowrap; }
+  .dd > summary::-webkit-details-marker { display: none; }
+  .dd > summary::after { content: ' ▾'; color: #777; }
+  .dd.on > summary { border-color: #5c9eff; background: #eef4ff; }
+  .dd .n { display: inline-block; min-width: 10px; margin-left: 5px; padding: 0 5px; border-radius: 8px; background: #2b85e5; color: #fff; font-size: 11px; text-align: center; }
+  .dd-body { position: absolute; top: calc(100% + 4px); left: 0; z-index: 1000;  /* under the sticky header (1001) */ max-height: 60vh; overflow-y: auto; padding: 8px 12px;
+    background: #fff; border: 1px solid #ccc; border-radius: 6px; box-shadow: 0 4px 12px rgba(0, 0, 0, .15); }
+  .dd-body label { display: flex; gap: 6px; align-items: center; padding: 2px 0; white-space: nowrap; }
+  .dd-body ul { margin: 0; padding-left: 18px; white-space: nowrap; }
+  .dd-grid { display: grid; grid-template-columns: repeat(4, max-content); gap: 2px 14px; align-items: center; }
+  .near-grid { grid-template-columns: repeat(2, max-content); }
+  .filter-summary { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 0 12px; }
+  .chip { font: inherit; font-size: 12px; padding: 1px 8px; border: 1px solid #9ec5fe; border-radius: 12px; background: #eef4ff; color: #0a366c; cursor: pointer; }
+  .chip:hover { background: #dbe7fb; }
+  .link { font: inherit; padding: 0; border: 0; background: none; color: #1f4e8c; text-decoration: underline; cursor: pointer; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 12px; }
+  /* Flats page cards, in the owner's order of interest: price, sizes, photos, nearby, then who and when. */
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; }
+  .lead { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid #e4e4e7; border-radius: 8px; }
+  .lead p { margin: 0; }
+  .lead .price { font-size: 22px; font-weight: 700; line-height: 1.2; }
+  .lead .rate { margin-left: 8px; font-size: 13px; font-weight: 400; color: #555; }
+  .lead .next.overdue { color: #c92a2a; font-weight: 600; }
+  .gallery.strip { grid-template-columns: repeat(3, 1fr); gap: 4px; }
+  .gallery.strip a:nth-child(n+4) { display: none; }  /* STRIP_TILES show; the rest stay so the viewer steps through them all */
+  .strip .more { position: absolute; inset: 0; display: grid; place-items: center; border-radius: 4px;
+    background: rgba(0, 0, 0, .45); color: #fff; font-size: 18px; font-weight: 600; pointer-events: none; }
+  .strip-empty { display: grid; place-items: center; aspect-ratio: 4 / 1; border-radius: 4px; background: #f4f4f5; color: #999; font-size: 12px; }
+  .near { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; font-size: 13px; }
+  .near span { padding: 3px 5px; border-radius: 4px; background: #f4f6fa; white-space: nowrap; }
+  .near b { display: block; font-size: 11px; font-weight: 500; color: #666; }
+  .near i { display: block; font-size: 11px; font-style: normal; color: #888; }
+  div.near.hint { display: block; font-size: 12px; }
+  /* Follow-ups page */
+  table.todo td { vertical-align: top; white-space: normal; }  /* text columns wrap so the actions keep their room */
+  table.todo td:first-child { white-space: nowrap; }
+  table.todo td.what { min-width: 140px; }
+  table.todo tr.group th { padding-top: 18px; font-size: 15px; background: none; border-bottom: 2px solid #ddd; }
+  .fu-actions { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; vertical-align: middle; }
+  .fu-actions button, .fu-actions input { font-size: 12px; padding: 0 6px; }
+  .fu-actions .move { margin-left: 6px; color: #777; font-size: 12px; }
+  details.idle { margin-top: 24px; }
+  details.idle summary { cursor: pointer; font-weight: 600; }
+  details.idle li { margin: 4px 0; }
+  table.nearby { width: auto; }
+  /* Small non-blocking notice, bottom right, e.g. after a Reminders pull. */
+  #notice { position: fixed; right: 16px; bottom: 16px; z-index: 1200; display: flex; gap: 10px; align-items: center; max-width: 440px;
+    padding: 8px 8px 8px 12px; background: #fff; border: 1px solid #ccc; border-left: 4px solid #2b7bd6; border-radius: 6px; box-shadow: 0 4px 12px rgba(0, 0, 0, .15); }
+  #notice[hidden] { display: none; }
+  #notice.error { border-left-color: #c92a2a; }
+  #notice button { border: 0; background: none; font-size: 18px; line-height: 1; cursor: pointer; }
 </style>
 </head>
 <body>
 <header>
-  <a href="#/">Follow-ups</a>
-  <a href="#/map">Map</a>
+  <nav><a href="#/">Flats</a><a href="#/follow-ups">Follow-ups</a><a href="#/map">Map</a></nav>
   <span class="spacer"></span>
-  <span>Show</span><span id="filter-slot"></span>
   <button id="import">Import listing</button>
   <button id="add">+ Add lead</button>
 </header>
 <main id="view"></main>
+<div id="notice" role="status" hidden><span></span><button type="button" aria-label="Dismiss">×</button></div>
 
 <dialog id="editor">
   <form id="flat-form" method="dialog">
@@ -171,8 +230,6 @@ const STATUSES = ['New', 'Visited', 'Shortlisted', 'Rejected'];
 const STATUS_COLORS = {New: '#2b7bd6', Visited: '#e08a1e', Shortlisted: '#2f9e44', Rejected: '#343a40'};
 const statusBadge = (status) => `<span class="badge status-${esc(status).toLowerCase()}">${esc(status)}</span>`;
 const SOURCES = ['Housing.com', '99acres', 'MagicBricks', 'NoBroker', 'Seller', 'Broker (WhatsApp)'];
-const FILTERS = [['active', 'Active (hide rejected)'], ['Shortlisted', 'Wishlist (shortlisted)'], ['New', 'New'],
-  ['Visited', 'Visited'], ['Rejected', 'Rejected'], ['all', 'All']];
 const AHMEDABAD = [23.0225, 72.5714];
 const SAME_BUILDING_M = 25;  // pins closer than this share one map marker
 const VIDEO_RE = /\.(mp4|m4v|webm|mov)$/i;  // keep in sync with VIDEO_EXTS in app.py
@@ -191,14 +248,44 @@ const METRICS = {
     bins: [[50, 'under 50 L'], [55, '50-55 L'], [60, '55-60 L'], [65, '60-65 L'], [Infinity, '65+ L']]},
   carpet_sqft: {label: 'Carpet area', value: (f) => f.carpet_sqft,
     bins: [[600, 'under 600 sq ft'], [700, '600-700'], [800, '700-800'], [900, '800-900'], [Infinity, '900+']]},
-  full_build_sqft: {label: 'Full build area', value: (f) => f.full_build_sqft,
+  full_build_sqft: {label: 'Full build area', short: 'Full build', value: (f) => f.full_build_sqft,
     bins: [[900, 'under 900 sq ft'], [1000, '900-1000'], [1100, '1000-1100'], [1200, '1100-1200'], [1400, '1200-1400'], [Infinity, '1400+']]},
   bhk: {label: 'BHK', value: (f) => f.bhk, bins: [[3, '2 BHK'], [Infinity, '3 BHK']]},  // 2.5 counts as 2, 4+ as 3
   rate: {label: '₹ per sq ft', value: (f) => ratePerSqft(f),
     bins: [[4000, 'under ₹4k/sq ft'], [5000, '4-5k'], [6000, '5-6k'], [7000, '6-7k'], [8000, '7-8k'], [9000, '8-9k'], [Infinity, '9k+']]},
-  carpet_pct: {label: 'Carpet % of full build', value: (f) => carpetPct(f),
+  carpet_pct: {label: 'Carpet % of full build', short: 'Carpet %', value: (f) => carpetPct(f),
     bins: [[55, 'under 55%'], [60, '55-60%'], [65, '60-65%'], [70, '65-70%'], [Infinity, '70%+']]},
 };
+// Nearby place kinds in the owner's order of interest. Keys match NEARBY_KINDS in app.py.
+// "highway" is the nearest main road of any size, a national highway or a city artery, hence its label.
+const NEARBY = [['hospital', 'Hospital'], ['highway', 'Main road'], ['park', 'Park'], ['derasar', 'Derasar'], ['mandir', 'Mandir']];
+const NEAR_LIMITS = [500, 1000, 2000, 3000, 5000];  // "Nearby within" choices in metres; the server searches 5 km out
+// What the "Has / missing" filter can test: key -> [label, does this flat have it].
+const HAS = {
+  contact: ['Contact', (f) => Boolean(f.contact?.trim())],
+  pin: ['Map pin', (f) => f.lat != null],
+  maps_link: ['Maps link', (f) => Boolean(f.maps_link?.trim())],
+  photos: ['Photos', (f) => f.photos.length > 0],
+  price: ['Price', (f) => f.price_lakh != null],
+  carpet: ['Carpet area', (f) => f.carpet_sqft != null],
+  full_build: ['Full build area', (f) => f.full_build_sqft != null],
+  nearby: ['Nearby places', (f) => Object.keys(f.nearby).length > 0],
+  follow_up: ['Open follow-up', (f) => f.open_follow_ups > 0],
+};
+// Flats page sort choices: key -> [label, value]. Missing values always sort last.
+const SORTS = {
+  follow_up: ['Next follow-up', (f) => f.next_follow_up],
+  price_lakh: ['Price', METRICS.price_lakh.value],
+  rate: ['Rate per sq ft', METRICS.rate.value],
+  carpet_sqft: ['Carpet area', METRICS.carpet_sqft.value],
+  carpet_pct: ['Carpet %', METRICS.carpet_pct.value],
+  ...Object.fromEntries(NEARBY.map(([kind, label]) => [`near_${kind}`, [`Distance to ${label.toLowerCase()}`, (f) => nearDist(f, kind)]])),
+  updated: ['Last updated', (f) => f.last_update],
+};
+const FILTER_KEY = 'flatTracker.filters';  // localStorage key of the shared filter and sort state
+const FILTER_SHELL = '<div id="filters" class="filters"></div><div id="filter-summary" class="filter-summary"></div>';
+const STRIP_TILES = 3;        // photo thumbnails on a lead card; keep in sync with the .gallery.strip CSS
+const PULL_EVERY_MS = 60000;  // pull follow-up changes back from Reminders at most this often
 const view = document.getElementById('view');
 const dialog = document.getElementById('editor');
 const form = document.getElementById('flat-form');
@@ -208,7 +295,14 @@ const stage = viewer.querySelector('.stage');
 const importer = document.getElementById('importer');
 const importForm = document.getElementById('import-form');
 const menuHandlers = {};            // hover menu name -> function called with the picked value
-let filter = 'active';              // header "Show" choice
+let filters = loadFilters();        // filter and sort state shared by Flats, Follow-ups and Map, kept in localStorage
+let allFlats = [];                  // the last /api/flats response; list pages filter it in the browser
+let redraw = null;                  // the current list page's redraw after a filter change; null on other pages
+let bulkNote = '';                  // progress or error of the bulk nearby lookup, shown beside its button
+let bulkFailed = false;             // whether bulkNote is an error
+let bulkBusy = false;               // a bulk lookup is running, so redraws leave its button alone
+let lastPull = 0;                   // when Reminders was last pulled, ms since epoch
+let noticeTimer = 0;                // pending auto-hide of the notice
 let activeMap = null;               // Leaflet map of the current view, torn down on navigation
 let colorBy = 'status';             // map colouring; kept across visits to the map
 let editingId = null;               // null while adding a new lead
@@ -294,14 +388,13 @@ document.addEventListener('keydown', (e) => {
 const fact = (label, value) => value == null || value === '' ? '' : `<dt>${label}</dt><dd>${esc(value)}</dd>`;
 
 /** One timeline entry, shared by the flat page and map popups. Follow-ups show their due date and state;
- *  withActions adds Done/Cancel (or Reopen) buttons, which only the flat page wires up. */
+ *  withActions adds Done/Cancel and reschedule (or Reopen) controls, which only the flat page wires up. */
 function noteItem(n, withActions = false) {
   const time = `<time>${n.created_at.replace('T', ' ').slice(0, 16)}</time>`;
   if (!n.due) return `<li>${time}<div class="body">${esc(n.body)}</div></li>`;
   const overdue = n.state === 'open' && n.due < today();
   const tag = n.state === 'open' ? (overdue ? 'overdue' : 'open') : `${n.state} ${n.closed_at.slice(0, 10)}`;
-  const button = (state, label) => `<button type="button" data-note="${n.id}" data-state="${state}">${label}</button>`;
-  const actions = !withActions ? '' : n.state === 'open' ? button('done', 'Done') + ' ' + button('cancelled', 'Cancel') : button('open', 'Reopen');
+  const actions = withActions ? followUpActions(n) : '';
   return `<li class="fu ${n.state}${overdue ? ' overdue' : ''}">${time}<b>Follow up ${n.due}</b><span class="tag">${tag}</span>${actions}<div class="body">${esc(n.body)}</div></li>`;
 }
 
@@ -329,15 +422,15 @@ document.addEventListener('mouseover', (e) => {
   for (const box of document.querySelectorAll('.menu.picked')) if (!box.contains(e.target)) box.classList.remove('picked');
 });
 
-/** Header filter. "active" hides rejected leads; "Shortlisted" doubles as the wishlist. */
-const matchesFilter = (flat) => filter === 'all' || (filter === 'active' ? flat.status !== 'Rejected' : flat.status === filter);
+/** Which bin a value falls in. Values below the first range land in it, as the legend says. */
+const binIndex = (bins, v) => bins.findIndex(([upper]) => v < upper);
 
 /** Dot colour for a flat under the current "Colour by" choice; grey when the value is missing. */
 function flatColor(f) {
   if (colorBy === 'status') return STATUS_COLORS[f.status];
   const {value, bins} = METRICS[colorBy];
   const v = value(f);
-  return v == null ? NO_DATA : shade(bins.findIndex(([upper]) => v < upper), bins.length);
+  return v == null ? NO_DATA : shade(binIndex(bins, v), bins.length);
 }
 
 /** Legend entries for the current "Colour by" choice. */
@@ -356,21 +449,255 @@ function baseMap(elId, center, zoom) {
   return map;
 }
 
-/** Pick the view from the URL hash and render it. */
+/** Pick the view from the URL hash, mark its header link and render it. */
 async function render() {
   if (activeMap) { activeMap.remove(); activeMap = null; }
-  const [, page, id] = location.hash.split('/');
+  redraw = null;
+  const [, page = '', id] = location.hash.split('/');
+  document.body.classList.toggle('fill', page === 'map');
+  const navPage = page === 'import' ? '' : page;  // an import lands on the Flats page
+  for (const a of document.querySelectorAll('header nav a')) a.classList.toggle('on', a.hash === `#/${navPage}`);
   try {
     if (page === 'map') await renderMap();
+    else if (page === 'follow-ups') await renderFollowUps();
     else if (page === 'flat') await renderFlat(Number(id));
     else if (page === 'import') await importListing();
-    else await renderTable();
+    else if (page === 'selfcheck') renderSelfCheck();
+    else await renderLeads();
+    if (redraw) pullReminders();  // only the three list pages set redraw; not awaited, it never blocks the page
   } catch (err) {
     view.innerHTML = `<p class="error">${esc(err.message)}</p>`;
   }
 }
 
-/** Warning tags for follow-up rows missing broker contact, a Google Maps link, or map coordinates. */
+/** Filter state everyone starts from and "Clear filters" returns to: every status except Rejected, nothing else set. */
+function defaultFilters() {
+  return {q: '', status: STATUSES.filter((s) => s !== 'Rejected'), metrics: {}, area: [], source: [], has: {}, near: {},
+    sort: 'follow_up', desc: false};
+}
+
+/** Saved filter state laid over the defaults, so a field added later still gets its default. Bad JSON falls back. */
+function loadFilters() {
+  try {
+    return {...defaultFilters(), ...JSON.parse(localStorage.getItem(FILTER_KEY))};
+  } catch {
+    return defaultFilters();
+  }
+}
+
+/** True when nothing but the sort differs from the default, so "Clear filters" would change nothing. */
+function isDefaultFilters() {
+  const withoutSort = ({sort, desc, ...rest}) => JSON.stringify(rest);
+  return withoutSort(filters) === withoutSort(defaultFilters());
+}
+
+/** Distance to the nearest place of a kind: by road when Google could route it, else straight line. Null when none.
+ *  The main road is always straight line: Google routes to one carriageway of it, so a flat standing on
+ *  Satellite Road gets a 1 km drive to "reach" the road it is already on. */
+function nearDist(f, kind) {
+  const p = f.nearby?.[kind];
+  if (!p) return null;
+  return kind === 'highway' ? p.straight_m : p.road_m ?? p.straight_m;
+}
+
+/**
+ * The filter predicate: does flat f pass filter state st? Pure (reads only constants), so filterSelfCheck can test it.
+ * Different filters combine with AND; the choices inside one multi-select group combine with OR.
+ */
+function passes(f, st) {
+  const q = st.q.trim().toLowerCase();
+  if (q && ![f.name, f.society, f.area, f.contact].some((v) => v?.toLowerCase().includes(q))) return false;
+  if (st.status.length && !st.status.includes(f.status)) return false;
+  if (st.area.length && !st.area.includes(f.area)) return false;
+  if (st.source.length && !st.source.includes(f.source)) return false;
+  for (const [key, picked] of Object.entries(st.metrics)) {
+    const m = METRICS[key];
+    if (!m || !picked.length) continue;  // a key from an older saved state, or nothing ticked
+    const v = m.value(f);
+    if (v == null || !picked.includes(m.bins[binIndex(m.bins, v)][1])) return false;  // a missing value fails
+  }
+  for (const [key, want] of Object.entries(st.has)) {
+    if (HAS[key] && want && HAS[key][1](f) !== (want === 'yes')) return false;
+  }
+  for (const [kind, max] of Object.entries(st.near)) {
+    const d = nearDist(f, kind);
+    if (max && (d == null || d > max)) return false;  // no place of that kind found fails a distance limit
+  }
+  return true;
+}
+
+/** Leads sorted by one SORTS key. Missing values go last in either direction; ties keep the API's order. */
+function sortFlats(flats, key, desc) {
+  const value = (SORTS[key] ?? SORTS.follow_up)[1];
+  return [...flats].sort((a, b) => {
+    const x = value(a), y = value(b);
+    if (x == null || y == null) return (x == null) - (y == null);
+    return (x < y ? -1 : x > y ? 1 : 0) * (desc ? -1 : 1);
+  });
+}
+
+/** The filter bar's dropdowns as [id, button label, panel html]. Area and source options come from the leads themselves. */
+function filterDropdowns() {
+  const checks = (group, values, picked, key = '') => values.map((v) => `<label><input type="checkbox" data-group="${group}"
+    data-key="${key}" value="${esc(v)}"${picked.includes(v) ? ' checked' : ''}>${esc(v)}</label>`).join('');
+  const present = (field) => [...new Set(allFlats.map((f) => f[field]).filter(Boolean))].sort();
+  const hasRows = Object.entries(HAS).map(([key, [label]]) => `<span>${label}</span>${[['', 'Any'], ['yes', 'Has it'], ['no', 'Missing']]
+    .map(([v, text]) => `<label><input type="radio" name="has-${key}" data-group="has" data-key="${key}" value="${v}"
+      ${(filters.has[key] ?? '') === v ? 'checked' : ''}>${text}</label>`).join('')}`).join('');
+  const nearRows = NEARBY.map(([kind, label]) => `<label for="near-${kind}">${label}</label>
+    <select id="near-${kind}" data-group="near" data-key="${kind}"><option value="">Any distance</option>
+    ${NEAR_LIMITS.map((m) => `<option value="${m}"${filters.near[kind] === m ? ' selected' : ''}>within ${fmtDist(m)}</option>`).join('')}</select>`).join('');
+  return [
+    ['status', 'Status', checks('status', STATUSES, filters.status)],
+    ...Object.entries(METRICS).map(([key, m]) => [key, m.short ?? m.label, checks('metric', m.bins.map(([, l]) => l), filters.metrics[key] ?? [], key)]),
+    ['area', 'Area', checks('area', present('area'), filters.area)],
+    ['source', 'Source', checks('source', present('source'), filters.source)],
+    ['has', 'Has / missing', `<div class="dd-grid">${hasRows}</div>`],
+    ['near', 'Nearby', `<div class="dd-grid near-grid">${nearRows}</div>`],
+  ];
+}
+
+/** How many choices are active in one dropdown, for the count on its button. */
+function ddCount(id) {
+  if (id === 'has' || id === 'near') return Object.keys(filters[id]).length;
+  return (METRICS[id] ? filters.metrics[id] : filters[id])?.length ?? 0;
+}
+
+/** A dropdown button's label: its title, plus a count when something in it is picked. */
+const ddLabel = (id, title) => `${esc(title)}${ddCount(id) ? `<span class="n">${ddCount(id)}</span>` : ''}`;
+
+/** The filter bar: a search box and one click-to-open dropdown per filter group. */
+function filterBarHtml() {
+  const dds = filterDropdowns().map(([id, title, body]) => `<details class="dd${ddCount(id) ? ' on' : ''}" data-dd="${id}"
+    data-title="${esc(title)}"><summary>${ddLabel(id, title)}</summary><div class="dd-body">${body}</div></details>`).join('');
+  return `<input type="search" data-group="q" placeholder="Search leads" title="Matches flat name, society, area and contact" aria-label="Search leads"
+    value="${esc(filters.q)}">${dds}`;
+}
+
+/** The active filters as [chip id, text] pairs for the removable chips under the bar. */
+function activeChips() {
+  const chips = [];
+  if (filters.q.trim()) chips.push(['q', `Search: ${filters.q.trim()}`]);
+  if (filters.status.length) chips.push(['status', `Status: ${filters.status.join(', ')}`]);
+  for (const [key, picked] of Object.entries(filters.metrics)) {
+    if (METRICS[key]) chips.push([`metrics:${key}`, `${METRICS[key].label}: ${picked.join(', ')}`]);
+  }
+  if (filters.area.length) chips.push(['area', `Area: ${filters.area.join(', ')}`]);
+  if (filters.source.length) chips.push(['source', `Source: ${filters.source.join(', ')}`]);
+  for (const [key, want] of Object.entries(filters.has)) {
+    if (HAS[key]) chips.push([`has:${key}`, `${want === 'yes' ? 'Has' : 'No'} ${HAS[key][0].toLowerCase()}`]);
+  }
+  for (const [kind, max] of Object.entries(filters.near)) {
+    const label = NEARBY.find(([k]) => k === kind)?.[1] ?? kind;
+    chips.push([`near:${kind}`, `${label} within ${fmtDist(max)}`]);
+  }
+  return chips;
+}
+
+/** The line under the bar: "N of M leads", a chip per active filter, and Clear filters when anything differs from the default. */
+function filterSummaryHtml() {
+  const n = allFlats.filter((f) => passes(f, filters)).length;
+  const chips = activeChips().map(([id, text]) => `<button type="button" class="chip" data-chip="${id}" title="Remove this filter">${esc(text)} ×</button>`);
+  const clear = isDefaultFilters() ? '' : '<button type="button" class="link" data-clear>Clear filters</button>';
+  return `<b>${n} of ${allFlats.length} leads</b>${chips.join('')}${clear}`;
+}
+
+/** Copy one filter bar control into the state. Lists are re-read from the dropdown's ticked boxes, so they keep option order. */
+function readFilterControl(el) {
+  const {group, key} = el.dataset;
+  const ticked = () => [...el.closest('.dd-body').querySelectorAll('input:checked')].map((i) => i.value);
+  if (group === 'q') filters.q = el.value;
+  else if (group === 'metric') filters.metrics[key] = ticked();
+  else if (group === 'has') filters.has[key] = el.value;
+  else if (group === 'near') filters.near[key] = Number(el.value);
+  else filters[group] = ticked();
+  // Drop "Any" and empty choices, so a state set back by hand compares equal to the default.
+  for (const part of [filters.metrics, filters.has, filters.near]) {
+    for (const k of Object.keys(part)) if (!part[k] || part[k].length === 0) delete part[k];
+  }
+}
+
+/** Save the filters, refresh the count and chips, and redraw the current list page. */
+function applyFilters() {
+  localStorage.setItem(FILTER_KEY, JSON.stringify(filters));
+  document.getElementById('filter-summary').innerHTML = filterSummaryHtml();
+  redraw();
+}
+
+/** Fill the page's filter bar and wire it to draw, the page's own redraw. Dropdowns stay open while you tick boxes. */
+function mountFilters(draw) {
+  redraw = draw;
+  const bar = document.getElementById('filters');
+  bar.innerHTML = filterBarHtml();
+  const onControl = (e) => {
+    readFilterControl(e.target);
+    const dd = e.target.closest('.dd');
+    if (dd) {
+      dd.querySelector('summary').innerHTML = ddLabel(dd.dataset.dd, dd.dataset.title);
+      dd.classList.toggle('on', ddCount(dd.dataset.dd) > 0);
+    }
+    applyFilters();
+  };
+  // Search reacts as you type; the rest on change. Checkboxes fire both events, so each control listens to one.
+  bar.oninput = (e) => { if (e.target.dataset.group === 'q') onControl(e); };
+  bar.onchange = (e) => { if (e.target.dataset.group !== 'q') onControl(e); };
+  // A panel that would run past the window's right edge opens leftwards instead. toggle doesn't bubble, hence capture.
+  bar.addEventListener('toggle', (e) => {
+    const panel = e.target.querySelector?.('.dd-body');
+    if (!e.target.open || !panel) return;
+    panel.style.left = panel.style.right = '';
+    if (panel.getBoundingClientRect().right > innerWidth - 8) { panel.style.left = 'auto'; panel.style.right = '0'; }
+  }, true);
+  applyFilters();
+}
+
+/** Remove one filter group by its chip id, e.g. "status", "metrics:price_lakh" or "near:hospital". */
+function dropChip(id) {
+  const [group, key] = id.split(':');
+  if (group === 'q') filters.q = '';
+  else if (key) delete filters[group][key];
+  else filters[group] = [];
+}
+
+/** Re-fetch the leads and redraw the current list page in place, keeping the scroll position (after a follow-up action, say). */
+async function reload() {
+  if (!redraw) return;
+  const y = scrollY;
+  allFlats = await api('/api/flats');
+  if (!redraw) return;  // left the page while waiting
+  applyFilters();
+  scrollTo(0, y);
+}
+
+/** A small notice in the corner that never blocks the page. Errors stay until dismissed; the rest fade after a few seconds. */
+function showNotice(text, isError = false) {
+  const box = document.getElementById('notice');
+  box.querySelector('span').textContent = text;
+  box.classList.toggle('error', isError);
+  box.hidden = false;
+  clearTimeout(noticeTimer);
+  if (!isError) noticeTimer = setTimeout(() => { box.hidden = true; }, 8000);
+}
+
+/**
+ * Bring back follow-ups ticked off or moved in Apple Reminders, at most once a minute, then redraw if any changed.
+ * Catches its own errors: the page-level unhandledrejection handler would alert, and this runs in the background.
+ */
+async function pullReminders() {
+  if (Date.now() - lastPull < PULL_EVERY_MS) return;
+  lastPull = Date.now();
+  try {
+    const {done, moved} = await api('/api/reminders/pull', 'POST');
+    const n = done + moved;
+    if (!n) return;
+    showNotice(`${n} follow-up${n === 1 ? '' : 's'} updated from Reminders`);
+    await reload();
+  } catch (err) {
+    showNotice(`Couldn't check Reminders: ${err.message}`, true);
+  }
+}
+
+/** Warning tags for lead cards missing broker contact, a Google Maps link, or map coordinates. */
 function missingMarkers(f) {
   const tags = [];
   if (!f.contact?.trim()) tags.push(['No contact', 'Broker contact is missing']);
@@ -382,43 +709,230 @@ function missingMarkers(f) {
   return tags;
 }
 
-/** Follow-up table: soonest due first (the API sorts), overdue rows in red. */
-async function renderTable() {
-  const flats = (await api('/api/flats')).filter(matchesFilter);
-  if (!flats.length) { view.innerHTML = '<p>No leads match this filter. Use "+ Add lead" to add one.</p>'; return; }
-  const now = today();
-  let missingContacts = 0, missingMaps = 0, missingPins = 0;
-  const rows = flats.map((f) => {
-    const markers = missingMarkers(f);
-    for (const [label] of markers) {
-      if (label === 'No contact') missingContacts++;
-      else if (label === 'No Maps link') missingMaps++;
-      else if (label === 'No map pin') missingPins++;
+/** "400 m" or "2.1 km". */
+const fmtDist = (m) => (m < 995 ? `${Math.round(m / 10) * 10} m` : `${+(m / 1000).toFixed(1)} km`);  // 995 m reads "1 km", not "1000 m"
+
+/** Drive time in whole minutes, at least 1. */
+const fmtMins = (s) => `${Math.max(1, Math.round(s / 60))} min`;
+
+/** The five nearby kinds as small cells, shared by lead cards and map hover cards. Road distance when there is one,
+ *  else straight line, marked. The place name and drive time sit in the tooltip. */
+function nearbyGrid(f) {
+  if (!Object.keys(f.nearby).length) return '<div class="near hint">Nearby places: not looked up</div>';
+  const cells = NEARBY.map(([kind, label]) => {
+    const p = f.nearby[kind];
+    if (!p) return `<span title="Nothing found nearby"><b>${label}</b>-</span>`;
+    const byRoad = kind !== 'highway' && p.road_m != null;  // see nearDist for why the main road never is
+    const tip = [p.name, byRoad && p.road_s != null && `${fmtMins(p.road_s)} drive`, !byRoad && 'straight-line distance'].filter(Boolean).join(', ');
+    // The main road cell carries no "straight line" marker: it would sit on every card and say nothing new.
+    return `<span title="${esc(tip)}"><b>${label}</b>${fmtDist(nearDist(f, kind))}${byRoad || kind === 'highway' ? '' : '<i>straight line</i>'}</span>`;
+  });
+  return `<div class="near">${cells.join('')}</div>`;
+}
+
+/** A card's photo strip: the first STRIP_TILES thumbnails, the last of them showing "+N" for the rest.
+ *  Every tile is in the DOM (the rest hidden by CSS), so the viewer steps through the whole gallery. */
+function photoStrip(photos) {
+  if (!photos.length) return '<div class="strip-empty">No photos yet</div>';
+  const more = photos.length - STRIP_TILES;
+  const tiles = photos.map((src, i) => (i === STRIP_TILES - 1 && more > 0
+    ? mediaTile(src).replace(/<\/a>$/, `<span class="more">+${more}</span></a>`) : mediaTile(src)));
+  return `<div class="gallery strip">${tiles.join('')}</div>`;
+}
+
+/** One lead on the Flats page, in the owner's order of interest: price, sizes, photos, nearby, then name and next step. */
+function leadCard(f) {
+  const rate = ratePerSqft(f);
+  const sizes = [f.carpet_sqft && `Carpet ${f.carpet_sqft} sq ft`, f.full_build_sqft && `Full build ${f.full_build_sqft} sq ft`,
+    carpetPct(f) != null && `${fmtPct(carpetPct(f))} carpet`, f.bhk && `${f.bhk} BHK`, f.floor && `Floor ${f.floor}`].filter(Boolean).map(esc).join(' · ');
+  const overdue = f.next_follow_up && f.next_follow_up < today();
+  const more = f.open_follow_ups > 1 ? ` <span class="hint">+${f.open_follow_ups - 1} more</span>` : '';
+  const next = f.next_follow_up ? `<p class="next${overdue ? ' overdue' : ''}">Next ${esc(followUp(f))}${more}</p>` : '<p class="hint">No follow-up planned</p>';
+  const tags = missingMarkers(f).map(([label, title]) => `<span class="tag warn" title="${esc(title)}">${esc(label)}</span>`).join('');
+  return `<article class="lead">
+    <div class="price">${f.price_lakh != null ? fmtPrice(f.price_lakh) : '<span class="hint">No price</span>'}${rate ? `<span class="rate">${fmtRate(rate)}</span>` : ''}</div>
+    <div>${sizes || '<span class="hint">No sizes yet</span>'}</div>
+    ${photoStrip(f.photos)}
+    ${nearbyGrid(f)}
+    <div><a href="#/flat/${f.id}"><b>${esc(f.name)}</b></a> ${statusBadge(f.status)}<div class="hint">${esc(place(f))}</div></div>
+    ${next}${tags ? `<div>${tags}</div>` : ''}
+  </article>`;
+}
+
+/** Pinned leads without nearby data, which the bulk button looks up. */
+const bulkTargets = (flats) => flats.filter((f) => f.lat != null && !Object.keys(f.nearby).length);
+
+/** The bulk lookup button (when there is anything to look up) and its progress or error line. */
+const bulkHtml = (n) => `${n ? `<button type="button" id="bulk-go">Look up nearby places for ${n} lead${n === 1 ? '' : 's'}</button> ` : ''}
+  <span id="bulk-note" class="${bulkFailed ? 'error' : 'hint'}">${esc(bulkNote)}</span>`;
+
+/** "Earliest first" and so on, worded for what the current sort compares. */
+function sortDirLabel() {
+  const [low, high] = ['follow_up', 'updated'].includes(filters.sort) ? ['Earliest', 'Latest']
+    : filters.sort.startsWith('near_') ? ['Nearest', 'Farthest'] : ['Lowest', 'Highest'];
+  return `${filters.desc ? high : low} first`;
+}
+
+/** Flats page: a card per lead that passes the filters, in the persisted sort order. */
+async function renderLeads() {
+  allFlats = await api('/api/flats');
+  bulkNote = '';
+  bulkFailed = false;
+  const sortOptions = Object.entries(SORTS).map(([key, [label]]) => [key, label]);
+  view.innerHTML = `${FILTER_SHELL}
+    <div class="toolbar"><span>Sort by</span>${menu('sort', sortOptions, filters.sort, (v) => { filters.sort = v; applyFilters(); })}
+      <button type="button" id="sort-dir"></button><span class="spacer"></span><span id="bulk"></span></div>
+    <div id="results"></div>`;
+  document.getElementById('sort-dir').onclick = () => { filters.desc = !filters.desc; applyFilters(); };
+  document.getElementById('bulk').onclick = (e) => { if (e.target.id === 'bulk-go') bulkNearby(); };
+  mountFilters(drawLeads);
+}
+
+/** Redraw the Flats page's cards, sort direction and bulk lookup button for the current filters. */
+function drawLeads() {
+  const shown = sortFlats(allFlats.filter((f) => passes(f, filters)), filters.sort, filters.desc);
+  document.getElementById('sort-dir').textContent = sortDirLabel();
+  if (!bulkBusy) document.getElementById('bulk').innerHTML = bulkHtml(bulkTargets(shown).length);
+  document.getElementById('results').innerHTML = shown.length ? `<div class="cards">${shown.map(leadCard).join('')}</div>`
+    : allFlats.length ? '<p>No leads match these filters. <button type="button" class="link" data-clear>Clear filters</button></p>'
+    : '<p>No leads yet. Use "+ Add lead" to add one.</p>';
+}
+
+/** Look up nearby places for each shown pinned lead that has none, one request at a time, stopping at the first error.
+ *  The error stays beside the button rather than in an alert. */
+async function bulkNearby() {
+  const targets = bulkTargets(allFlats.filter((f) => passes(f, filters)));
+  const note = (text, failed = false) => {
+    bulkNote = text;
+    bulkFailed = failed;
+    const el = document.getElementById('bulk-note');
+    if (el) { el.textContent = text; el.className = failed ? 'error' : 'hint'; }
+  };
+  bulkBusy = true;
+  document.getElementById('bulk-go').disabled = true;
+  let i = 0;
+  try {
+    for (; i < targets.length; i++) {
+      note(`Looking up ${i + 1} of ${targets.length}...`);
+      await api(`/api/flats/${targets[i].id}/nearby`, 'POST');
     }
-    const badges = markers.map(([label, title]) => `<span class="tag warn" title="${esc(title)}">${esc(label)}</span>`).join('');
-    return `
-    <tr class="${f.next_follow_up && f.next_follow_up < now ? 'overdue' : ''}">
-      <td>${esc(f.next_follow_up)}</td>
-      <td>${esc(f.follow_up_label)}${f.open_follow_ups > 1 ? ` <span class="hint">+${f.open_follow_ups - 1} more</span>` : ''}</td>
-      <td><a href="#/flat/${f.id}">${esc(f.name)}</a></td>
-      <td>${badges}</td>
-      <td>${esc(f.society)}</td><td>${esc(f.area)}</td>
-      <td>${esc(f.bhk)}</td><td>${fmtPrice(f.price_lakh)}</td>
-      <td>${esc(f.carpet_sqft)}</td><td>${esc(f.full_build_sqft)}</td><td>${esc(f.floor)}</td>
-      <td>${statusBadge(f.status)}</td>
-      <td>${esc(f.source)}</td><td>${esc(f.contact)}</td><td>${f.last_update.slice(0, 10)}</td>
-    </tr>`;
+    note(`Looked up ${targets.length} lead${targets.length === 1 ? '' : 's'}.`);
+  } catch (err) {
+    note(`Stopped at ${targets[i].name} (${i + 1} of ${targets.length}): ${err.message}`, true);
+  } finally {
+    bulkBusy = false;
+  }
+  await reload();
+}
+
+/** Move a follow-up's day by some days. Counted from today when it's already overdue, so "+1 day" never lands in the past. */
+function shiftDue(due, days) {
+  const d = new Date(`${due < today() ? today() : due}T00:00`);
+  d.setDate(d.getDate() + days);
+  return d.toLocaleDateString('en-CA');
+}
+
+/** Done / Cancel and reschedule controls for an open follow-up, or Reopen for a closed one.
+ *  Shared by the flat page timeline and the Follow-ups page; wireFollowUpActions sends them. */
+function followUpActions(n) {
+  const btn = (attrs, label, title = '') => `<button type="button" data-note="${n.id}" ${attrs}${title ? ` title="${title}"` : ''}>${label}</button>`;
+  if (n.state !== 'open') return `<span class="fu-actions">${btn('data-state="open"', 'Reopen')}</span>`;
+  const move = (days, label) => { const due = shiftDue(n.due, days); return btn(`data-due="${due}"`, label, `Move to ${due}`); };
+  return `<span class="fu-actions">${btn('data-state="done"', 'Done')}${btn('data-state="cancelled"', 'Cancel')}
+    <span class="move">Move</span>${move(1, '+1 day')}${move(3, '+3 days')}${move(7, '+1 week')}
+    <input type="date" data-note="${n.id}" min="${today()}" title="Move to a specific day" aria-label="Move to a specific day"></span>`;
+}
+
+/** Send follow-up actions clicked inside root to the API, then run after() to show the result.
+ *  Assigns onclick/onchange rather than adding listeners, so wiring the same element twice never doubles a request. */
+function wireFollowUpActions(root, after) {
+  const send = async (id, body) => {
+    await api(`/api/notes/${id}`, 'PATCH', body);
+    await after();
+  };
+  root.onclick = (e) => {
+    const b = e.target.closest('button[data-note]');
+    if (b) return send(b.dataset.note, b.dataset.state ? {state: b.dataset.state} : {due: b.dataset.due});
+  };
+  root.onchange = (e) => {
+    const input = e.target.closest('input[type=date][data-note]');
+    // Typing a year fires change per digit (year 0002 is a valid date), so only a day from today on is sent.
+    if (input?.value >= today()) return send(input.dataset.note, {due: input.value});
+  };
+}
+
+/** Follow-ups page: every open follow-up of the filtered leads as a to-do list, plus the leads with no next step. */
+async function renderFollowUps() {
+  allFlats = await api('/api/flats');
+  view.innerHTML = `${FILTER_SHELL}<div id="results"></div>`;
+  wireFollowUpActions(document.getElementById('results'), reload);
+  mountFilters(drawFollowUps);
+}
+
+/** One to-do row: due date, what to do, which flat, contact, status and the actions. */
+const todoRow = ([n, f]) => `<tr class="${n.due < today() ? 'overdue' : ''}"><td>${esc(n.due)}</td><td class="what">${esc(n.body)}</td>
+  <td><a href="#/flat/${f.id}">${esc(f.name)}</a><div class="hint">${esc(place(f))}</div></td>
+  <td>${f.contact ? esc(f.contact) : '<span class="tag warn">No contact</span>'}</td><td>${statusBadge(f.status)}</td><td>${followUpActions(n)}</td></tr>`;
+
+/** Collapsed list of leads with no open follow-up, which means no next step. */
+function idleHtml(flats, open) {
+  if (!flats.length) return '';
+  const items = flats.map((f) => `<li><a href="#/flat/${f.id}">${esc(f.name)}</a> ${statusBadge(f.status)} <span class="hint">${esc(place(f))}</span></li>`);
+  return `<details class="idle"${open ? ' open' : ''}><summary>${flats.length} lead${flats.length === 1 ? '' : 's'} with no open follow-up</summary>
+    <ul>${items.join('')}</ul></details>`;
+}
+
+/** Redraw the to-do table, grouped Overdue / Today / Upcoming and soonest first, and the no-next-step list. */
+function drawFollowUps() {
+  const now = today();
+  const shown = allFlats.filter((f) => passes(f, filters));
+  const todos = shown.flatMap((f) => f.notes.filter((n) => n.state === 'open').map((n) => [n, f]))
+    .sort(([a], [b]) => a.due.localeCompare(b.due) || a.id - b.id);
+  const groups = [['Overdue', (d) => d < now], ['Today', (d) => d === now], ['Upcoming', (d) => d > now]];
+  const body = groups.map(([title, test]) => {
+    const rows = todos.filter(([n]) => test(n.due));
+    return rows.length ? `<tr class="group"><th colspan="6">${title} <span class="hint">${rows.length}</span></th></tr>${rows.map(todoRow).join('')}` : '';
   }).join('');
-  const summaryParts = [
-    missingContacts && `${missingContacts} missing broker contact`,
-    missingMaps && `${missingMaps} missing Google Maps link`,
-    missingPins && `${missingPins} missing map pin`,
-  ].filter(Boolean);
-  const summary = summaryParts.length ? `<p class="hint table-summary">${summaryParts.join(' · ')}</p>` : '';
-  view.innerHTML = `${summary}<table>
-    <thead><tr><th>Follow-up</th><th>To do</th><th>Flat</th><th>Missing</th><th>Society</th><th>Area</th><th>BHK</th><th>Price</th>
-      <th>Carpet sq ft</th><th>Full build sq ft</th><th>Floor</th><th>Status</th><th>Source</th><th>Contact</th><th>Updated</th></tr></thead>
-    <tbody>${rows}</tbody></table>`;
+  const results = document.getElementById('results');
+  const idleOpen = results.querySelector('details.idle')?.open;  // stays open across a redraw
+  results.innerHTML = (body ? `<table class="todo">${body}</table>` : '<p>No open follow-ups for these leads.</p>')
+    + idleHtml(shown.filter((f) => f.status !== 'Rejected' && !f.open_follow_ups), idleOpen);
+}
+
+/** Asserts on the pure filter predicate and the sort; #/selfcheck runs it. Throws on the first failing case. */
+function filterSelfCheck() {
+  const flat = {id: 1, name: 'B-702', society: 'Shivalik Skyz', area: 'Bopal', contact: 'Ramesh', status: 'New', source: 'Seller',
+    price_lakh: 57, carpet_sqft: 700, full_build_sqft: 1100, bhk: 2, lat: 23, lng: 72.5, maps_link: '', photos: [], open_follow_ups: 1,
+    nearby: {hospital: {straight_m: 800, road_m: 1500}, park: {straight_m: 300, road_m: null}, highway: {straight_m: 6, road_m: 1019}}};
+  const st = (over) => ({...defaultFilters(), ...over});
+  const cases = [
+    ['the default keeps a New lead', st({}), true],
+    ['status drops it', st({status: ['Rejected']}), false],
+    ['search ignores case and reads society', st({q: 'SKYZ'}), true],
+    ['search with no match', st({q: 'Thaltej'}), false],
+    ['bins in one group combine with OR', st({metrics: {price_lakh: ['55-60 L', '65+ L']}}), true],
+    ['groups combine with AND', st({metrics: {price_lakh: ['55-60 L'], carpet_sqft: ['900+']}}), false],
+    ['rate per sq ft is on full build', st({metrics: {rate: ['5-6k']}}), true],
+    ['area and source', st({area: ['Bopal', 'Shela'], source: ['Seller']}), true],
+    ['has and missing together', st({has: {contact: 'yes', photos: 'no', maps_link: 'no'}}), true],
+    ['has photos fails without photos', st({has: {photos: 'yes'}}), false],
+    ['road distance wins over straight line', st({near: {hospital: 1000}}), false],
+    ['straight line when there is no road distance', st({near: {park: 500}}), true],
+    ['a kind not found fails a distance limit', st({near: {derasar: 5000}}), false],
+    ['the main road counts in a straight line, whatever the drive', st({near: {highway: 500}}), true],
+  ];
+  for (const [name, state, want] of cases) if (passes(flat, state) !== want) throw new Error(`filterSelfCheck failed: ${name}`);
+  const noPrice = {...flat, id: 2, price_lakh: null};
+  if (passes(noPrice, st({metrics: {price_lakh: ['55-60 L']}}))) throw new Error('filterSelfCheck failed: a lead without a price passed a price filter');
+  for (const desc of [false, true]) {
+    if (sortFlats([noPrice, flat], 'price_lakh', desc)[1] !== noPrice) throw new Error('filterSelfCheck failed: missing values must sort last');
+  }
+}
+
+/** #/selfcheck: run filterSelfCheck and print "ok", or the failure via render's error line. */
+function renderSelfCheck() {
+  filterSelfCheck();
+  view.innerHTML = '<p>ok</p>';
 }
 
 /** Cluster flats whose pins are within SAME_BUILDING_M of a group's first pin. ponytail: O(n²), fine for hundreds of leads. */
@@ -443,7 +957,7 @@ function cardHtml(group) {
     return `<section>
       <p><b><i class="dot" style="background:${flatColor(f)}"></i><a href="#/flat/${f.id}">${esc(f.name)}</a></b>
       ${statusBadge(f.status)}</p>
-      <p>${facts}</p>${due}${media}${notes}</section>`;
+      <p>${facts}</p>${nearbyGrid(f)}${due}${media}${notes}</section>`;
   });
   const title = [place(group[0]), group.length > 1 && `${group.length} flats`].filter(Boolean).join(' · ');
   return `${title ? `<h3>${esc(title)}</h3>` : ''}<div class="flats">${sections.join('')}</div>`;
@@ -487,29 +1001,38 @@ function buildingMarker(group) {
   return marker;
 }
 
-/** Every pinned lead on one map, grouped by building, coloured by the "Colour by" choice. */
+/** Every pinned lead that passes the filters on one map, grouped by building, coloured by the "Colour by" choice.
+ *  Nearby places are text in the hover card only: they come from Google and must not be plotted on OSM tiles. */
 async function renderMap() {
-  const flats = (await api('/api/flats')).filter(matchesFilter);
-  const groups = groupByBuilding(flats.filter((f) => f.lat != null));
-  const unpinned = flats.filter((f) => f.lat == null).length;
+  allFlats = await api('/api/flats');
   const options = [['status', 'Status'], ...Object.entries(METRICS).map(([key, m]) => [key, m.label])];
-  // Redraw markers in place on a colour change so the map keeps its zoom and position.
-  const draw = () => {
-    layer.clearLayers();
-    document.getElementById('legend').innerHTML = legendHtml();
-    for (const group of groups) buildingMarker(group).addTo(layer);
-  };
-  view.innerHTML = `<div class="legend"><span>Colour by</span>${menu('color-by', options, colorBy, (v) => { colorBy = v; draw(); })}
-    <span class="legend" id="legend"></span>${unpinned ? `<span class="hint">${unpinned} lead(s) have no pin yet</span>` : ''}</div>
+  view.innerHTML = `${FILTER_SHELL}<div class="legend"><span>Colour by</span>${menu('color-by', options, colorBy, (v) => { colorBy = v; redraw(); })}
+    <span class="legend" id="legend"></span><span id="unpinned"></span></div>
     <div class="map-wrap"><div id="map" class="map-full"></div><div id="card" class="card"></div></div>`;
   card = document.getElementById('card');
   card.onmouseenter = () => clearTimeout(hideTimer);
   card.onmouseleave = hideCardSoon;
   activeMap = baseMap('map', AHMEDABAD, 12);
   activeMap.on('movestart zoomstart', hideCard);  // the card is placed for where the icon was
+  new ResizeObserver(() => activeMap?.invalidateSize()).observe(document.getElementById('map'));  // the filter rows can wrap
   const layer = L.layerGroup().addTo(activeMap);
-  draw();
-  if (groups.length) activeMap.fitBounds(L.latLngBounds(groups.map((g) => [g[0].lat, g[0].lng])), {padding: [40, 40], maxZoom: 15});
+  // Filter and colour changes redraw markers in place, so the map keeps its zoom and position.
+  mountFilters(() => drawMap(layer));
+  const pins = allFlats.filter((f) => f.lat != null && passes(f, filters));
+  if (pins.length) activeMap.fitBounds(L.latLngBounds(pins.map((f) => [f.lat, f.lng])), {padding: [40, 40], maxZoom: 15});
+}
+
+/** Redraw the map's markers, legend and list of leads without a pin for the current filters and colouring. */
+function drawMap(layer) {
+  const shown = allFlats.filter((f) => passes(f, filters));
+  const unpinned = shown.filter((f) => f.lat == null);
+  hideCard();  // its building may just have been filtered out
+  layer.clearLayers();
+  for (const group of groupByBuilding(shown.filter((f) => f.lat != null))) buildingMarker(group).addTo(layer);
+  document.getElementById('legend').innerHTML = legendHtml();
+  const items = unpinned.map((f) => `<li><a href="#/flat/${f.id}">${esc(f.name)}</a> <span class="hint">${esc(place(f))}</span></li>`).join('');
+  document.getElementById('unpinned').innerHTML = unpinned.length ? `<details class="dd"><summary>${unpinned.length}
+    lead${unpinned.length === 1 ? ' has' : 's have'} no pin yet</summary><div class="dd-body"><ul>${items}</ul></div></details>` : '';
 }
 
 /** Flat page: facts, quick status change, pin map, photo gallery, notes timeline. */
@@ -540,6 +1063,7 @@ async function renderFlat(id) {
     <h2>Location</h2>
     <div id="mini-map" class="map-mini"></div>
     <p class="hint">${hasPin ? 'Click the map to move the pin.' : 'No pin yet. Click the map to set one.'}</p>
+    ${nearbySection(f)}
     <h2>Photos and videos <button id="open-folder">Open folder</button></h2>
     <p class="hint">${esc(f.photos_dir)}</p>
     <div class="gallery">${photos || '<p class="hint">Nothing yet. Click "Open folder", drop photos (JPG, PNG) or videos (MP4, MOV) in, then reload.</p>'}</div>
@@ -565,12 +1089,43 @@ async function renderFlat(id) {
     await api(`/api/flats/${id}/notes`, 'POST', {body: e.target.body.value, due: e.target.due.value || null});
     render();
   };
-  // Done / Cancel / Reopen on follow-ups: the entry stays on the timeline with its new state.
-  view.querySelector('.timeline').onclick = async (e) => {
-    const b = e.target.closest('button[data-state]');
-    if (!b) return;
-    await api(`/api/notes/${b.dataset.note}`, 'PATCH', {state: b.dataset.state});
-    render();
+  wireNearbyButton(id);
+  // Done / Cancel / Reopen and reschedule on follow-ups: the entry stays on the timeline with its new state or day.
+  wireFollowUpActions(view.querySelector('.timeline'), render);
+}
+
+/** Flat page "Nearby" section: each kind's nearest place, straight-line and road distance and drive time, and a lookup button. */
+function nearbySection(f) {
+  const found = Object.values(f.nearby);
+  const fetched = found.map((p) => p.fetched_at).sort().pop();
+  const rows = NEARBY.map(([kind, label]) => {
+    const p = f.nearby[kind];
+    const cells = p ? `<td>${esc(p.name)}</td><td>${fmtDist(p.straight_m)}</td><td>${p.road_m == null ? '-' : fmtDist(p.road_m)}</td>
+      <td>${p.road_s == null ? '-' : fmtMins(p.road_s)}</td>` : '<td colspan="4" class="hint">Nothing found nearby</td>';
+    return `<tr><th>${label}</th>${cells}</tr>`;
+  }).join('');
+  const table = found.length ? `<table class="nearby"><thead><tr><th></th><th>Nearest</th><th>Straight line</th><th>By road</th>
+    <th>Drive</th></tr></thead><tbody>${rows}</tbody></table>` : '';
+  return `<h2>Nearby <button type="button" id="nearby-go">${found.length ? 'Refresh' : 'Look up nearby'}</button></h2>
+    <p id="nearby-msg" class="hint">${fetched ? `Looked up ${esc(fetched.replace('T', ' ').slice(0, 16))}` : 'Not looked up yet.'}</p>${table}`;
+}
+
+/** Wire the flat page's nearby lookup button. Errors (no pin, no Google key, Google failing) show in the section, not an alert. */
+function wireNearbyButton(id) {
+  const button = document.getElementById('nearby-go');
+  const msg = document.getElementById('nearby-msg');
+  button.onclick = async () => {
+    button.disabled = true;
+    msg.className = 'hint';
+    msg.textContent = 'Looking up nearby places...';
+    try {
+      await api(`/api/flats/${id}/nearby`, 'POST');
+      render();
+    } catch (err) {
+      msg.className = 'error';
+      msg.textContent = err.message;
+      button.disabled = false;
+    }
   };
 }
 
@@ -670,13 +1225,13 @@ function listingBookmark(app) {
   window.open(`${app}/#/import/${encodeURIComponent(JSON.stringify(listing))}`);
 }
 
-/** #/import/<json> comes from the listing bookmark: show the table with the add dialog open and prefilled. */
+/** #/import/<json> comes from the listing bookmark: show the Flats page with the add dialog open and prefilled. */
 async function importListing() {
   const listing = JSON.parse(decodeURIComponent(location.hash.slice('#/import/'.length)));
   history.replaceState(null, '', '#/');  // so a reload or Back doesn't import it again
   // Listing pages carry coordinates but no Maps link, so build one. The Maps link field already reads ?q=lat,lng.
   if (listing.lat != null && !listing.maps_link) listing.maps_link = `https://www.google.com/maps?q=${listing.lat},${listing.lng}`;
-  await renderTable();
+  await renderLeads();
   await openEditor({status: 'New', ...listing});
 }
 
@@ -707,7 +1262,20 @@ form.addEventListener('submit', async (e) => {
   const target = `#/flat/${saved.id}`;
   if (location.hash === target) render(); else location.hash = target;  // hashchange renders otherwise
 });
-document.getElementById('filter-slot').innerHTML = menu('filter', FILTERS, filter, (v) => { filter = v; render(); });
+/** Close an open filter dropdown when a click lands outside it; <details> alone stays open until its summary is clicked. */
+document.addEventListener('click', (e) => {
+  for (const d of document.querySelectorAll('details.dd[open]')) if (!d.contains(e.target)) d.open = false;
+});
+/** A chip removes its filter; "Clear filters" (under the bar or in an empty page) restores the default but keeps the sort. */
+view.addEventListener('click', (e) => {
+  const control = e.target.closest('[data-chip], [data-clear]');
+  if (!control) return;
+  if (control.dataset.chip) dropChip(control.dataset.chip);
+  else filters = {...defaultFilters(), sort: filters.sort, desc: filters.desc};
+  document.getElementById('filters').innerHTML = filterBarHtml();
+  applyFilters();
+});
+document.querySelector('#notice button').onclick = () => { document.getElementById('notice').hidden = true; };
 document.getElementById('add').onclick = () => openEditor();
 document.getElementById('import').onclick = () => { importForm.reset(); importer.showModal(); };
 importForm.addEventListener('submit', (e) => {

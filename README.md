@@ -27,18 +27,41 @@ A local web app for tracking flat leads while house hunting in Ahmedabad. It's o
 
 ## Features
 
-### Follow-up table
+### Flats
 
-The home page (`#/`) lists every lead, soonest open follow-up first, with overdue rows in red. The "Show" menu filters by status. The default hides Rejected leads, and Shortlisted doubles as a wishlist.
+The home page (`#/`) is for browsing. Each lead is a card that reads in the order I compare flats:
+
+1. Price, and the rate per sq ft of full build.
+2. Carpet, full build, carpet %, BHK and floor.
+3. The first three photos, with a "+N" for the rest. A click opens the viewer on the whole gallery.
+4. Distance to the nearest hospital, main road, park, derasar and mandir. Hover a distance for the place name and drive time.
+5. Name, status, the next follow-up (red when overdue) and tags for a missing contact, Maps link or pin.
+
+"Sort by" orders the cards by next follow-up, price, rate, carpet area, carpet %, distance to any of the five places, or last update. Leads missing the sorted value always go last.
+
+### Filters
+
+Flats, Follow-ups and Map share one filter bar, and the browser remembers it across pages and reloads.
+
+- Search matches flat name, society, area and contact.
+- Status, price, carpet area, full build, BHK, rate per sq ft, carpet %, area and source are tick lists.
+- "Has / missing" asks for leads that have, or lack, a contact, map pin, Maps link, photos, price, carpet area, full build area, nearby places or an open follow-up.
+- "Nearby" keeps leads with a hospital, main road, park, derasar or mandir within 500 m to 5 km.
+
+Different filters combine with AND. Ticks inside one list combine with OR. So "55-60 L or 60-65 L, has photos, mandir within 2 km" is three clicks. Active filters show as chips you can remove one at a time, next to a count like "2 of 19 leads". The default hides Rejected leads, and Shortlisted doubles as a wishlist.
+
+### Follow-ups
+
+`#/follow-ups` is the to-do list: one row per open follow-up, grouped into Overdue, Today and Upcoming. Each row has Done and Cancel, and it moves with "+1 day", "+3 days", "+1 week" or a date picker. A move on an overdue item counts from today. Below the table sits a list of leads with no open follow-up, which are the ones with no next step.
 
 ### Map
 
-`#/map` puts every pinned lead on an OpenStreetMap map through Leaflet, so there's no API key to manage.
+`#/map` puts every pinned lead that passes the filters on an OpenStreetMap map through Leaflet.
 
 - Flats within 25 m of each other share one pin, a pill with a coloured dot per flat.
 - "Colour by" switches the dots between status, price, carpet area, full build area, BHK, rate per sq ft and carpet as a % of full build. A legend follows the choice.
-- Hovering a pin opens a card for the whole building: each flat's facts, next follow-up, photos, videos and notes. The card stays open while the mouse is on it.
-- A counter shows how many leads have no pin yet.
+- Hovering a pin opens a card for the whole building: each flat's facts, nearby distances, next follow-up, photos, videos and notes. The card stays open while the mouse is on it.
+- "N leads have no pin yet" opens a list of them, so a filter never hides a lead silently.
 
 ### Flat page
 
@@ -47,6 +70,7 @@ The home page (`#/`) lists every lead, soonest open follow-up first, with overdu
 - Facts, including two computed ones: carpet as a % of full build, and rate per sq ft of full build.
 - A status menu (New, Visited, Shortlisted, Rejected). Each change is logged on the timeline.
 - A mini map. Click it to set the pin, or to move it after a confirm.
+- A Nearby table: the nearest place of each kind with its straight-line distance, road distance and drive time, and a button to look them up again.
 - A gallery of the flat's photos and videos, plus an "Open folder" button that opens the folder in Finder so you can drag files in.
 - Click a photo or video, here or in a map card, to open it in a full-window viewer. The arrow keys or the on-screen arrows step through that flat's gallery, and Esc closes it. Cmd-click still opens the file in a new tab.
 
@@ -68,21 +92,36 @@ Save also downloads the listing's photos into the flat's folder. That's only the
 
 The bookmark exists because housing.com blocks requests from our server, so the page has to be read in your browser. It holds one reader per site. Adding a site means a new reader in `listingBookmark` (index.html) and its image host in `LISTING_PHOTO_HOSTS` (app.py).
 
+### Nearby places
+
+For each pinned lead the app finds the nearest hospital, park, derasar, mandir and main road, and how far each is by road.
+
+- Hospitals, parks, derasars and mandirs come from Google's Places API. "Derasar" means the nearest Shwetambar derasar or Sthanakvasi upashray. Places with Digambar in the name are skipped. Road distance and drive time come from Google's Routes API. Each lookup sends that flat's coordinates to Google.
+- Main roads come from OpenStreetMap. That covers the national highways and the ring road, plus city arteries such as Satellite Road, 132 Ft Ring Road and Ashram Road. The app downloads them once into `~/FlatHunt/highways.json` and measures against them locally. Delete that file to download a fresh copy.
+- A lookup runs when a lead is saved with a new pin, from the flat page's button, or for every lead on screen that lacks one through "Look up nearby places for N leads" on the Flats page. Results are stored, so each flat costs one lookup until its pin moves.
+- A lookup searches 5 km out. A kind with nothing in range shows "-".
+
+The Google key goes in `~/FlatHunt/google-maps-key.txt`, one line, or in a `GOOGLE_MAPS_API_KEY` environment variable. The key's Cloud project needs "Places API (New)" and "Routes API" enabled and a billing account linked. One flat takes 5 searches and 5 route elements, far inside Google's monthly free allowance for personal use. Without a key everything else still works and the lookup buttons say what's missing.
+
+Place names and distances appear as text only. Google's places are never drawn on the OpenStreetMap map.
+
 ### Notes and follow-ups
 
-Each flat has a timeline. A note with a date becomes a follow-up. A flat can have any number of open follow-ups, and the earliest one drives the table's sort order. Mark a follow-up Done or Cancelled and it stays on the timeline with its closing date. Reopen undoes a mis-click.
+Each flat has a timeline. A note with a date becomes a follow-up. A flat can have any number of open follow-ups, and the earliest one is the "next follow-up" the Flats page sorts by. Mark a follow-up Done or Cancelled and it stays on the timeline with its closing date. Reopen undoes a mis-click. The same Done, Cancel and move controls as the Follow-ups page sit on each open entry.
 
 ### Apple Reminders sync (macOS)
 
-Follow-ups mirror one way into a "Flat Hunt" list in Reminders.
+Follow-ups mirror into a "Flat Hunt" list in Reminders, and two kinds of change come back.
 
 - The reminder title carries the follow-up text and the flat's name. Its notes hold the contact, the area and a link back to the flat page.
 - Done ticks the reminder off. Cancelled deletes it. Reopening makes a fresh one.
 - Editing a flat's name, society, area or contact updates its open reminders.
 - A time you add by hand in Reminders survives later syncs. Only the day moves.
+- Moving a follow-up's day in the app moves the reminder.
+- Tick a reminder off on your phone or Mac and the follow-up becomes Done here. Change its day there and the day changes here. The app checks when you open Flats, Follow-ups or Map, at most once a minute, and a small notice says how many changed. A reminder deleted by hand changes nothing here.
 - If Reminders refuses (on first run it asks for permission), the edit rolls back and the page shows the error. A follow-up is never saved without its reminder.
 
-On Linux the sync is off and everything else works.
+On Linux the sync is off and everything else works. `FLATHUNT_REMINDERS=off` turns it off on a Mac too, which is handy for trying the app against test data.
 
 ### Photo and video folders
 
@@ -103,7 +142,7 @@ You need [uv](https://docs.astral.sh/uv/). It installs FastAPI and uvicorn on fi
 uv run app.py     # any OS: then open http://127.0.0.1:8765
 ```
 
-Leaflet and the map tiles load from the internet. Everything else is local.
+Leaflet and the map tiles load from the internet, and nearby lookups call Google and OpenStreetMap. Everything else is local.
 
 ## Tests
 
@@ -116,11 +155,20 @@ uv run test_follow_ups.py    # timeline, follow-up migration, sort order
 uv run test_reminders.py     # Reminders sync with osascript faked
 uv run test_reminders.py --live   # drives the real Reminders app in a throwaway list, then deletes it
 uv run test_import.py        # listing photo import with the network faked
+uv run test_nearby.py        # nearby places with Google and OpenStreetMap faked
+```
+
+The page has its own check for the filter and sort logic. Open `http://127.0.0.1:8765/#/selfcheck` and it prints "ok".
+
+To try the app without touching your leads or Reminders:
+
+```sh
+FLATHUNT_DIR=/tmp/flathunt-test FLATHUNT_REMINDERS=off uv run app.py
 ```
 
 ## Files
 
-- `app.py`: the backend. API, SQLite schema and migrations, photo filing, Reminders sync.
+- `app.py`: the backend. API, SQLite schema and migrations, photo filing, Reminders sync, nearby places.
 - `index.html`: the whole UI, hash-routed, no build step.
 - `start.sh`: launcher.
 - `test_*.py`: the self-checks above.

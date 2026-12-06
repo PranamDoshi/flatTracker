@@ -6,10 +6,14 @@
 
 Serves the single-page UI, a small JSON API, and photos and videos straight from disk,
 filed as photos/<source>/<price band>/<area>/<society>/<flat name> #<id>/.
-On macOS, follow-ups are mirrored one-way into the "Flat Hunt" list in Apple Reminders.
+On macOS, follow-ups are mirrored into the "Flat Hunt" list in Apple Reminders, and ticks or moved days
+can be pulled back. Pinned flats get their nearest hospital, park, derasar and mandir via Google,
+and their nearest main road via OpenStreetMap.
 Run with `uv run app.py`, or `./start.sh` to also open Firefox.
 """
 
+import json
+import math
 import mimetypes
 import os
 import re
@@ -17,6 +21,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 import uuid
 from collections import defaultdict
@@ -24,13 +29,13 @@ from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 from typing import Literal
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 HERE = Path(__file__).parent
 # Data lives outside the code folder so a code reset never touches leads or photos.
@@ -39,8 +44,9 @@ DB_PATH = DATA_DIR / "flats.db"
 PHOTOS_DIR = DATA_DIR / "photos"
 PORT = 8765  # off 8000/8080 so it doesn't fight other dev servers
 APP_URL = f"http://127.0.0.1:{PORT}"
-# Apple Reminders list that follow-ups are mirrored into. None turns syncing off (Linux, and the tests).
-REMINDERS_LIST = "Flat Hunt" if sys.platform == "darwin" else None
+# Apple Reminders list that follow-ups are mirrored into. None turns syncing off (Linux, the tests, and
+# FLATHUNT_REMINDERS=off for running on a Mac without touching Reminders).
+REMINDERS_LIST = "Flat Hunt" if sys.platform == "darwin" and os.environ.get("FLATHUNT_REMINDERS") != "off" else None
 # Flat fields a reminder shows; editing any of them refreshes the flat's open reminders.
 REMINDER_FIELDS = ("name", "society", "area", "contact")
 
@@ -64,6 +70,35 @@ COORD_PATTERNS = (
     re.compile(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)"),
     re.compile(r"(?<![\d.])(-?\d{1,2}\.\d+),\s*\+?(-?\d{1,3}\.\d+)"),
 )
+
+# Nearby places, one row per kind per pinned flat.
+NEARBY_KINDS = ("hospital", "park", "derasar", "mandir", "highway")
+NEARBY_FIELDS = ("name", "lat", "lng", "straight_m", "road_m", "road_s", "fetched_at")  # what the API returns per kind
+NEARBY_RADIUS_M = 5000  # places further than this from the pin don't count
+# For the owner only Shwetambar derasars and Sthanakvasi upashrays count as "derasar". These words in a name
+# mean a Digambar temple or a Jain dining hall instead.
+# ponytail: name check only. A Digambar temple named just "Jain Mandir" still counts, since Google has no
+# field for the sect; a per-place allow or block list would fix that, if it ever shows up.
+NOT_DERASAR = ("digambar", "digamber", "દિગંબર", "दिगंबर", "bhojanshala")
+# (kind, text query, Google place type or None, words that disqualify a result's name). Tune a search here.
+# A kind may have several searches; the nearest result across them wins.
+PLACE_SEARCHES = (
+    ("hospital", "hospital", "hospital", ()),
+    ("park", "park", "park", ()),
+    # ponytail: name check only. A Jain temple whose name lacks "jain" and "derasar" still counts as a mandir;
+    # checking each result's types would catch it, if that ever matters.
+    ("mandir", "mandir", "hindu_temple", ("jain", "derasar")),
+    # Google has no Jain temple type, so the text queries do the work. Two of them: the derasar query alone
+    # leaves out upashrays that the upashray query finds.
+    ("derasar", "Jain derasar", None, NOT_DERASAR),
+    ("derasar", "Jain upashray", None, NOT_DERASAR),
+)
+PLACES_URL = "https://places.googleapis.com/v1/places:searchText"
+ROUTES_URL = "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
+# Tried in order: the main Overpass server often answers 502 "at capacity", so a public mirror backs it up.
+OVERPASS_URLS = ("https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter")
+HIGHWAY_BBOX = (22.90, 72.35, 23.20, 72.75)  # south, west, north, east: Ahmedabad and its ring road
+EARTH_RADIUS_M = 6371000
 
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS flats (
@@ -96,6 +131,19 @@ CREATE TABLE IF NOT EXISTS notes (
     state TEXT CHECK (state IN ('open', 'done', 'cancelled')),
     closed_at TEXT,
     reminder_id TEXT  -- the matching Apple Reminders item; NULL until synced, and again once deleted
+);
+-- Nearest place of each kind to a flat's pin. Cleared when the pin moves, since it describes the old spot.
+CREATE TABLE IF NOT EXISTS nearby (
+    flat_id INTEGER NOT NULL REFERENCES flats(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN {NEARBY_KINDS!r}),
+    name TEXT NOT NULL,
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    straight_m INTEGER NOT NULL,
+    road_m INTEGER,  -- NULL when Google found no driving route or the route lookup failed
+    road_s INTEGER,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (flat_id, kind)
 );
 """
 # Columns added after the first version; init() adds them to databases created before them.
@@ -154,9 +202,17 @@ class PhotoImport(BaseModel):
 
 
 class NotePatch(BaseModel):
-    """Close a follow-up as done or cancelled, or reopen one closed by mistake."""
+    """Close a follow-up as done or cancelled, reopen one closed by mistake, and/or move it to another day."""
 
-    state: Literal["open", "done", "cancelled"]
+    state: Literal["open", "done", "cancelled"] | None = None
+    due: date | None = None
+
+    @model_validator(mode="after")
+    def needs_a_change(self):
+        """An empty PATCH is a client bug, so it gets a 422 rather than a silent no-op."""
+        if self.state is None and self.due is None:
+            raise ValueError("Send state, due, or both")
+        return self
 
 
 def now() -> str:
@@ -334,11 +390,26 @@ def sync_photo_dir(con: sqlite3.Connection, flat: dict) -> None:
 # and values arrive as argv rather than spliced into source, so quotes in a note can't break the script.
 # argv: action (upsert | complete | delete), list name, reminder id ('' for none), title, notes, due (YYYY-MM-DD).
 # Prints the reminder's id, or nothing once it's gone.
+# argv for pull: 'pull', list name, then one reminder id per arg. Prints a JSON list, one entry per id.
 REMINDER_JXA = """
 function addDays(t, n) { const x = new Date(t); x.setDate(x.getDate() + n); return x; }
 
-function run([action, listName, id, title, notes, due]) {
+// Read-only: whether each reminder still exists, whether it's ticked off, and its due day in local time.
+// dueDate(), not alldayDueDate(): scripting reports an allday date even for timed reminders (see upsert below),
+// while dueDate() is midnight for an all-day reminder and the real time otherwise, so its local day is right both ways.
+function pull(app, ids) {
+  const day = (t) => t && [t.getFullYear(), t.getMonth() + 1, t.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
+  return JSON.stringify(ids.map((id) => {
+    const r = app.reminders.byId(id);
+    try { r.id(); } catch (e) { return {id, exists: false}; }  // deleted by hand in Reminders
+    return {id, exists: true, completed: r.completed(), due: day(r.dueDate())};
+  }));
+}
+
+function run(argv) {
+  const [action, listName, id, title, notes, due] = argv;
   const app = Application('Reminders');
+  if (action === 'pull') return pull(app, argv.slice(2));
   let r = null;
   if (id) {
     r = app.reminders.byId(id);
@@ -467,6 +538,209 @@ def download_photo(url: str, target: Path) -> bool:
     return True
 
 
+def google_key() -> str | None:
+    """The Google Maps key from GOOGLE_MAPS_API_KEY or DATA_DIR/google-maps-key.txt.
+
+    Read on every lookup, so dropping the file in needs no restart. Never logged or returned.
+    """
+    if key := os.environ.get("GOOGLE_MAPS_API_KEY", "").strip():
+        return key
+    path = DATA_DIR / "google-maps-key.txt"
+    return (path.read_text().strip() or None) if path.exists() else None
+
+
+def http_post(url: str, data: bytes, headers: dict) -> bytes:
+    """POST and return the response body. The one network hop for nearby lookups, so tests swap it for a fake."""
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.read()
+
+
+def google_post(url: str, body: dict, key: str, field_mask: str):
+    """POST JSON to a Google Maps API and return the parsed reply. Any failure is a 502 carrying Google's message."""
+    headers = {"X-Goog-Api-Key": key, "X-Goog-FieldMask": field_mask, "Content-Type": "application/json"}
+    try:
+        return json.loads(http_post(url, json.dumps(body).encode(), headers))
+    except urllib.error.HTTPError as exc:  # Google explains a bad key, quota or request in the error body
+        try:
+            message = json.loads(exc.read())["error"]["message"]
+        except (OSError, ValueError, LookupError, TypeError):
+            message = str(exc)
+        raise HTTPException(502, f"Google said: {message}")
+    except (OSError, ValueError) as exc:  # network down, timeout, or a reply that isn't JSON
+        raise HTTPException(502, f"Couldn't reach Google: {exc}")
+
+
+def haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Great-circle distance in metres, for ranking places by how close they really are."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    a = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lng2 - lng1) / 2) ** 2
+    return 2 * EARTH_RADIUS_M * math.asin(math.sqrt(a))
+
+
+def nearest_place(key: str, lat: float, lng: float, search: tuple) -> dict | None:
+    """The closest result of one PLACE_SEARCHES entry within NEARBY_RADIUS_M, as a nearby row, or None."""
+    kind, query, place_type, skip_words = search
+    body = {
+        "textQuery": query,
+        "locationBias": {"circle": {"center": {"latitude": lat, "longitude": lng}, "radius": NEARBY_RADIUS_M}},
+        "rankPreference": "DISTANCE",
+        "pageSize": 20,  # the most Google gives, at no extra cost: skip words can reject the first several
+    }
+    if place_type:
+        body |= {"includedType": place_type, "strictTypeFiltering": True}
+    places = google_post(PLACES_URL, body, key, "places.displayName,places.location").get("places", [])
+    best = None
+    for place in places:
+        name = place.get("displayName", {}).get("text", "")
+        if any(word in name.lower() for word in skip_words):
+            continue
+        p_lat, p_lng = place["location"]["latitude"], place["location"]["longitude"]
+        dist = haversine_m(lat, lng, p_lat, p_lng)
+        # Our own distance, not Google's order: a location bias ranks, it doesn't promise nearest-first.
+        if dist <= NEARBY_RADIUS_M and (best is None or dist < best["straight_m"]):
+            best = {"kind": kind, "name": name, "lat": p_lat, "lng": p_lng, "straight_m": dist}
+    return best
+
+
+def load_highways() -> list[dict]:
+    """Main roads around Ahmedabad as [{name, points: [[lat, lng], ...]}], [] if unavailable.
+
+    "Main road" is OpenStreetMap's motorway, trunk, primary and secondary classes: what matters to the owner is
+    the nearest big road, and city arteries like Satellite Road are only "secondary" there. The kind keeps its
+    first name, "highway", in the database and API.
+    Fetched once from OpenStreetMap's Overpass API into DATA_DIR/highways.json. Delete that file to refetch.
+    """
+    path = DATA_DIR / "highways.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    south, west, north, east = HIGHWAY_BBOX
+    query = f'[out:json][timeout:60];way["highway"~"^(motorway|trunk|primary|secondary)$"]({south},{west},{north},{east});out tags geom;'
+    ways = None
+    for url in OVERPASS_URLS:
+        try:
+            reply = http_post(url, urlencode({"data": query}).encode(), {"User-Agent": "flat-tracker/1.0"})
+            ways = json.loads(reply)["elements"]
+            break
+        except (OSError, ValueError, LookupError) as exc:
+            print(f"Couldn't fetch main roads from {urlparse(url).hostname}: {exc}")
+    if ways is None:  # nothing saved, so the next lookup tries again
+        return []
+    def label(tags: dict) -> str:
+        """Name plus road number: a bare "ISKCON Flyover" doesn't say it's the SG Highway, "(NH147)" does."""
+        name, ref = tags.get("name"), tags.get("ref")
+        return f"{name} ({ref})" if name and ref else name or ref or "Unnamed main road"
+
+    roads = [{"name": label(w.get("tags", {})), "points": [[g["lat"], g["lon"]] for g in w["geometry"]]}
+             for w in ways if w.get("geometry")]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(roads))
+    return roads
+
+
+def nearest_highway(lat: float, lng: float, roads: list[dict]) -> dict | None:
+    """The closest point on any main road segment to the pin, as a nearby row, or None with no roads.
+
+    Projects onto a flat plane around the pin (x east, y north, metres). Within a city that is off by
+    well under a metre per kilometre, plenty for "how far is the main road".
+    """
+    per_deg_lat = math.radians(1) * EARTH_RADIUS_M
+    per_deg_lng = per_deg_lat * math.cos(math.radians(lat))
+    best = None
+    for road in roads:
+        pts = [((p_lng - lng) * per_deg_lng, (p_lat - lat) * per_deg_lat) for p_lat, p_lng in road["points"]]
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            dx, dy = bx - ax, by - ay
+            seg = dx * dx + dy * dy
+            # Fraction along the segment of the foot of the perpendicular from the pin (the origin), clamped to the ends.
+            t = 0.0 if seg == 0 else max(0.0, min(1.0, -(ax * dx + ay * dy) / seg))
+            x, y = ax + t * dx, ay + t * dy
+            dist = math.hypot(x, y)
+            if best is None or dist < best["straight_m"]:
+                best = {"kind": "highway", "name": road["name"], "lat": lat + y / per_deg_lat,
+                        "lng": lng + x / per_deg_lng, "straight_m": dist}
+    return best
+
+
+def add_road_distances(key: str, lat: float, lng: float, rows: list[dict]) -> None:
+    """Fill road_m/road_s on rows from one Google route matrix call. On failure rows keep straight-line only."""
+    def waypoint(p_lat: float, p_lng: float) -> dict:
+        """Routes API waypoint for a coordinate."""
+        return {"waypoint": {"location": {"latLng": {"latitude": p_lat, "longitude": p_lng}}}}
+
+    body = {"origins": [waypoint(lat, lng)], "destinations": [waypoint(r["lat"], r["lng"]) for r in rows],
+            "travelMode": "DRIVE"}
+    try:
+        cells = google_post(ROUTES_URL, body, key, "destinationIndex,distanceMeters,duration,condition")
+        for cell in cells:
+            if cell.get("condition") != "ROUTE_EXISTS":
+                continue
+            row = rows[cell.get("destinationIndex", 0)]  # proto3 JSON drops fields that are 0
+            row["road_m"] = cell.get("distanceMeters", 0)
+            row["road_s"] = round(float(cell.get("duration", "0s").rstrip("s")))
+    except (HTTPException, LookupError, ValueError, TypeError, AttributeError) as exc:
+        print(f"Couldn't get road distances, keeping straight-line ones: {getattr(exc, 'detail', exc)}")
+
+
+def lookup_nearby(lat: float, lng: float) -> list[dict]:
+    """Nearest place of each kind to a pin, with straight-line and (when Google can route it) road distance.
+
+    No key is a 400; a failed place search is a 502. Main roads and road distances are best effort.
+    """
+    key = google_key()
+    if not key:
+        raise HTTPException(400, f"No Google Maps key. Put it in {DATA_DIR / 'google-maps-key.txt'} "
+                                 "or set GOOGLE_MAPS_API_KEY, then try again.")
+    nearest = {}  # kind -> its closest row across that kind's searches
+    for search in PLACE_SEARCHES:
+        row = nearest_place(key, lat, lng, search)
+        if row and (row["kind"] not in nearest or row["straight_m"] < nearest[row["kind"]]["straight_m"]):
+            nearest[row["kind"]] = row
+    rows = list(nearest.values())
+    if highway := nearest_highway(lat, lng, load_highways()):
+        rows.append(highway)
+    for row in rows:
+        row |= {"straight_m": round(row["straight_m"]), "road_m": None, "road_s": None}
+    if rows:
+        add_road_distances(key, lat, lng, rows)
+    return rows
+
+
+def refresh_nearby(flat_id: int) -> None:
+    """Look up a flat's nearby places and replace its rows. Network calls run outside db() so they hold no lock."""
+    with db() as con:
+        flat = fetch_flat(con, flat_id)
+    if flat["lat"] is None or flat["lng"] is None:
+        raise HTTPException(422, "Set the flat's pin first.")
+    rows = lookup_nearby(flat["lat"], flat["lng"])
+    with db() as con:
+        now_flat = fetch_flat(con, flat_id)
+        if (now_flat["lat"], now_flat["lng"]) != (flat["lat"], flat["lng"]):
+            return  # the pin moved while we were asking Google; these rows describe the old spot
+        con.execute("DELETE FROM nearby WHERE flat_id = ?", (flat_id,))
+        con.executemany(
+            "INSERT INTO nearby (flat_id, kind, name, lat, lng, straight_m, road_m, road_s, fetched_at) "
+            "VALUES (:flat_id, :kind, :name, :lat, :lng, :straight_m, :road_m, :road_s, :fetched_at)",
+            [{**row, "flat_id": flat_id, "fetched_at": now()} for row in rows],
+        )
+
+
+def try_refresh_nearby(flat_id: int) -> None:
+    """refresh_nearby after a flat is saved with a new pin. Best effort: saving a lead never fails because of Google."""
+    try:
+        refresh_nearby(flat_id)
+    except Exception as exc:  # no key, Google down, anything: the lead is already saved
+        print(f"Skipped nearby places for flat {flat_id}: {getattr(exc, 'detail', exc)}")
+
+
+def group_nearby(rows) -> defaultdict:
+    """nearby rows as {flat_id: {kind: {name, lat, lng, straight_m, road_m, road_s, fetched_at}}}; {} for none."""
+    out = defaultdict(dict)
+    for row in rows:
+        out[row["flat_id"]][row["kind"]] = {f: row[f] for f in NEARBY_FIELDS}
+    return out
+
+
 app = FastAPI(title="Flat tracker")
 # check_dir=False so importing this module (e.g. from the tests) doesn't need the data folder.
 app.mount("/photos", StaticFiles(directory=PHOTOS_DIR, check_dir=False), name="photos")
@@ -492,12 +766,14 @@ def list_flats():
     with db() as con:
         flats = [dict(r) for r in con.execute("SELECT * FROM flats")]
         notes = con.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
+        nearby = group_nearby(con.execute("SELECT * FROM nearby"))  # one query for all flats
     by_flat = defaultdict(list)
     for n in notes:
         by_flat[n["flat_id"]].append(dict(n))
     flats = [attach_timeline(flat, by_flat[flat["id"]]) for flat in flats]
     for flat in flats:  # the map's hover card shows them; ponytail: one folder listing per flat, fine for hundreds
         flat["photos"] = media_urls(flat["photo_dir"])
+        flat["nearby"] = nearby[flat["id"]]
     # Sorted here, not in SQL, because the next follow-up is derived from the timeline.
     flats.sort(key=lambda f: (f["next_follow_up"] is None, f["next_follow_up"] or "", f["id"]))
     return flats
@@ -513,6 +789,8 @@ def create_flat(flat: FlatCreate):
     with db() as con:
         flat_id = con.execute(sql, list(fields.values())).lastrowid
         sync_photo_dir(con, fetch_flat(con, flat_id))
+    if flat.lat is not None and flat.lng is not None:
+        try_refresh_nearby(flat_id)  # after commit, so a slow Google never holds the write lock
     return get_flat(flat_id)
 
 
@@ -523,6 +801,7 @@ def get_flat(flat_id: int):
         flat = fetch_flat(con, flat_id)
         notes = con.execute("SELECT * FROM notes WHERE flat_id = ? ORDER BY id DESC", (flat_id,))
         attach_timeline(flat, [dict(n) for n in notes])
+        flat["nearby"] = group_nearby(con.execute("SELECT * FROM nearby WHERE flat_id = ?", (flat_id,)))[flat_id]
     flat["photos_dir"] = str(PHOTOS_DIR / flat["photo_dir"])
     flat["photos"] = media_urls(flat["photo_dir"])
     return flat
@@ -544,8 +823,13 @@ def update_flat(flat_id: int, patch: FlatPatch):
                 for row in con.execute("SELECT id FROM notes WHERE flat_id = ? AND state = 'open'", (flat_id,)).fetchall():
                     sync_reminder(con, row["id"])
             sync_photo_dir(con, fetch_flat(con, flat_id))
+        pin_moved = any(k in fields and fields[k] != old[k] for k in ("lat", "lng"))
+        if pin_moved:  # the old rows describe the old spot, so they go with this edit
+            con.execute("DELETE FROM nearby WHERE flat_id = ?", (flat_id,))
         if fields.get("status", old["status"]) != old["status"]:
             add_note(con, flat_id, f"Status: {old['status']} → {fields['status']}")
+    if pin_moved:
+        try_refresh_nearby(flat_id)  # after commit, so a slow Google never holds the write lock
     return get_flat(flat_id)
 
 
@@ -561,19 +845,69 @@ def create_note(flat_id: int, note: NoteIn):
 
 @app.patch("/api/notes/{note_id}")
 def update_note(note_id: int, patch: NotePatch):
-    """Close a follow-up as done/cancelled, or reopen it. It stays on the timeline either way."""
+    """Close a follow-up as done/cancelled, reopen it, or move its day. It stays on the timeline either way."""
     with db() as con:
         row = con.execute("SELECT flat_id, due FROM notes WHERE id = ?", (note_id,)).fetchone()
-        if row is None or row["due"] is None:  # plain notes have no state to change
+        if row is None or row["due"] is None:  # plain notes have no state or day to change
             raise HTTPException(404, "Follow-up not found")
         ts = now()
-        con.execute(
-            "UPDATE notes SET state = ?, closed_at = ? WHERE id = ?",
-            (patch.state, None if patch.state == "open" else ts, note_id),
-        )
+        if patch.state:
+            con.execute(
+                "UPDATE notes SET state = ?, closed_at = ? WHERE id = ?",
+                (patch.state, None if patch.state == "open" else ts, note_id),
+            )
+        if patch.due:
+            con.execute("UPDATE notes SET due = ? WHERE id = ?", (patch.due.isoformat(), note_id))
         con.execute("UPDATE flats SET last_update = ? WHERE id = ?", (ts, row["flat_id"]))
-        sync_reminder(con, note_id)  # reopening a cancelled one makes a fresh reminder, since the old was deleted
+        # Reopening a cancelled one makes a fresh reminder, since the old was deleted; a new day moves the reminder.
+        sync_reminder(con, note_id)
     return get_flat(row["flat_id"])
+
+
+@app.post("/api/reminders/pull")
+def pull_reminders():
+    """Bring back what was changed by hand in Reminders: ticked off becomes done here, a moved day moves the due.
+
+    Read-only on the Reminders side. A reminder deleted by hand is left alone; the next upsert recreates it.
+    """
+    if REMINDERS_LIST is None:
+        return {"done": 0, "moved": 0}
+    with db() as con:
+        rows = con.execute(
+            "SELECT id, flat_id, due, reminder_id FROM notes WHERE state = 'open' AND reminder_id IS NOT NULL"
+        ).fetchall()
+    if not rows:
+        return {"done": 0, "moved": 0}
+    # One osascript call for all of them, made outside db() so a slow Reminders doesn't hold the write lock.
+    remote = {r["id"]: r for r in json.loads(call_reminders("pull", REMINDERS_LIST, *(r["reminder_id"] for r in rows)))}
+    done = moved = 0
+    changed = set()
+    ts = now()
+    with db() as con:
+        for row in rows:
+            got = remote.get(row["reminder_id"], {})
+            if not got.get("exists"):
+                continue
+            # "state = 'open'" again: the follow-up may have been closed here while osascript ran.
+            if got.get("due") and got["due"] != row["due"]:
+                if con.execute("UPDATE notes SET due = ? WHERE id = ? AND state = 'open'", (got["due"], row["id"])).rowcount:
+                    moved += 1
+                    changed.add(row["flat_id"])
+            if got.get("completed"):
+                if con.execute(
+                    "UPDATE notes SET state = 'done', closed_at = ? WHERE id = ? AND state = 'open'", (ts, row["id"])
+                ).rowcount:
+                    done += 1
+                    changed.add(row["flat_id"])
+        con.executemany("UPDATE flats SET last_update = ? WHERE id = ?", [(ts, flat_id) for flat_id in changed])
+    return {"done": done, "moved": moved}
+
+
+@app.post("/api/flats/{flat_id}/nearby")
+def update_nearby(flat_id: int):
+    """Look up (or refresh) a flat's nearest hospital, park, derasar, mandir and main road, then return the flat."""
+    refresh_nearby(flat_id)
+    return get_flat(flat_id)
 
 
 @app.post("/api/flats/{flat_id}/open-folder")
