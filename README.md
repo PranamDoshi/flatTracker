@@ -62,6 +62,7 @@ Different filters combine with AND. Ticks inside one list combine with OR. So "5
 - "Colour by" switches the dots between status, price, carpet area, full build area, BHK, rate per sq ft and carpet as a % of full build. A legend follows the choice.
 - Hovering a pin opens a card for the whole building: each flat's facts, nearby distances, next follow-up, photos, videos and notes. The card stays open while the mouse is on it.
 - "N leads have no pin yet" opens a list of them, so a filter never hides a lead silently.
+- "Places found" has a tick box each for hospitals, parks, derasars and mandirs. Ticking one draws every place of that kind the nearby lookups have found as a small dot, with its name on hover. The dots ignore the lead filters, and the browser remembers the ticks.
 
 ### Flat page
 
@@ -98,12 +99,14 @@ For each pinned lead the app finds the nearest hospital, park, derasar, mandir a
 
 - Hospitals, parks, derasars and mandirs come from Google's Places API. "Derasar" means the nearest Shwetambar derasar or Sthanakvasi upashray. Places with Digambar in the name are skipped. Road distance and drive time come from Google's Routes API. Each lookup sends that flat's coordinates to Google.
 - Main roads come from OpenStreetMap. That covers the national highways and the ring road, plus city arteries such as Satellite Road, 132 Ft Ring Road and Ashram Road. The app downloads them once into `~/FlatHunt/highways.json` and measures against them locally. Delete that file to download a fresh copy.
-- A lookup runs when a lead is saved with a new pin, from the flat page's button, or for every lead on screen that lacks one through "Look up nearby places for N leads" on the Flats page. Results are stored, so each flat costs one lookup until its pin moves.
+- A lookup runs when a lead is saved with a new pin, from the flat page's button, or through "Look up nearby places for N leads" on the Flats page. That button takes every pinned lead that passes the filters, including leads that already have data, and asks before it looks those up again.
 - A lookup searches 5 km out. A kind with nothing in range shows "-".
+- Every place a lookup finds is saved, not only the nearest, and feeds the map's "Places found" dots. A place found from several flats is saved once.
+- Google data is kept for 30 days. Each start of the app clears nearby results and saved places fetched longer ago than that. The Flats page then says how many pinned leads have no nearby places, and "Show them" filters down to those leads so the look up button refreshes only them. A fresh lookup restarts the 30 days. `GOOGLE_KEEP_DAYS` in `app.py` sets the number.
 
 The Google key goes in `~/FlatHunt/google-maps-key.txt`, one line, or in a `GOOGLE_MAPS_API_KEY` environment variable. The key's Cloud project needs "Places API (New)" and "Routes API" enabled and a billing account linked. One flat takes 5 searches and 5 route elements, far inside Google's monthly free allowance for personal use. Without a key everything else still works and the lookup buttons say what's missing.
 
-Place names and distances appear as text only. Google's places are never drawn on the OpenStreetMap map.
+The place dots put Google's places on an OpenStreetMap map, which Google's terms don't allow. That was a deliberate choice for a private, short-lived app. The 30-day limit follows Google's rule for stored coordinates.
 
 ### Notes and follow-ups
 

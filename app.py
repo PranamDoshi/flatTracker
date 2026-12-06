@@ -8,7 +8,8 @@ Serves the single-page UI, a small JSON API, and photos and videos straight from
 filed as photos/<source>/<price band>/<area>/<society>/<flat name> #<id>/.
 On macOS, follow-ups are mirrored into the "Flat Hunt" list in Apple Reminders, and ticks or moved days
 can be pulled back. Pinned flats get their nearest hospital, park, derasar and mandir via Google,
-and their nearest main road via OpenStreetMap.
+and their nearest main road via OpenStreetMap. Every place a lookup finds is kept for the map's place dots.
+Google data is cleared GOOGLE_KEEP_DAYS after it was fetched.
 Run with `uv run app.py`, or `./start.sh` to also open Firefox.
 """
 
@@ -26,7 +27,7 @@ import urllib.request
 import uuid
 from collections import defaultdict
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote, unquote, urlencode, urlparse
@@ -75,6 +76,9 @@ COORD_PATTERNS = (
 NEARBY_KINDS = ("hospital", "park", "derasar", "mandir", "highway")
 NEARBY_FIELDS = ("name", "lat", "lng", "straight_m", "road_m", "road_s", "fetched_at")  # what the API returns per kind
 NEARBY_RADIUS_M = 5000  # places further than this from the pin don't count
+# Google lets its place coordinates be stored this long. init() clears lookups older than this at every start,
+# and the Flats page then asks for a fresh lookup. Keep in sync with KEEP_DAYS in index.html.
+GOOGLE_KEEP_DAYS = 30
 # For the owner only Shwetambar derasars and Sthanakvasi upashrays count as "derasar". These words in a name
 # mean a Digambar temple or a Jain dining hall instead.
 # ponytail: name check only. A Digambar temple named just "Jain Mandir" still counts, since Google has no
@@ -144,6 +148,15 @@ CREATE TABLE IF NOT EXISTS nearby (
     road_s INTEGER,
     fetched_at TEXT NOT NULL,
     PRIMARY KEY (flat_id, kind)
+);
+-- Every place a lookup found, for the map's place dots. A place found again gets a new fetched_at.
+CREATE TABLE IF NOT EXISTS places (
+    id TEXT PRIMARY KEY,  -- Google's place id, so a place found from several flats is stored once
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    fetched_at TEXT NOT NULL
 );
 """
 # Columns added after the first version; init() adds them to databases created before them.
@@ -244,6 +257,12 @@ def init() -> None:
                 if col not in have:
                     con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
         migrate_follow_ups(con)
+        # The owner's call: keep Google's data no longer than Google allows. A flat's nearby rows share one
+        # fetched_at, so they go together and the lead reads "not looked up" again.
+        # ponytail: checked at start only, as asked. An app left running for weeks keeps older rows until it restarts.
+        cutoff = (datetime.now() - timedelta(days=GOOGLE_KEEP_DAYS)).isoformat(timespec="seconds")
+        for table in ("nearby", "places"):
+            con.execute(f"DELETE FROM {table} WHERE fetched_at < ?", (cutoff,))
         # Migrates old photos/<id> folders and re-files everything after a PRICE_BANDS edit.
         for row in con.execute("SELECT * FROM flats").fetchall():
             try:
@@ -578,8 +597,8 @@ def haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return 2 * EARTH_RADIUS_M * math.asin(math.sqrt(a))
 
 
-def nearest_place(key: str, lat: float, lng: float, search: tuple) -> dict | None:
-    """The closest result of one PLACE_SEARCHES entry within NEARBY_RADIUS_M, as a nearby row, or None."""
+def search_places(key: str, lat: float, lng: float, search: tuple) -> list[dict]:
+    """Every result of one PLACE_SEARCHES entry whose name passes its skip words, with its distance from the pin."""
     kind, query, place_type, skip_words = search
     body = {
         "textQuery": query,
@@ -589,18 +608,17 @@ def nearest_place(key: str, lat: float, lng: float, search: tuple) -> dict | Non
     }
     if place_type:
         body |= {"includedType": place_type, "strictTypeFiltering": True}
-    places = google_post(PLACES_URL, body, key, "places.displayName,places.location").get("places", [])
-    best = None
+    # places.id costs nothing extra: the display name already puts the search in the dearer price tier.
+    places = google_post(PLACES_URL, body, key, "places.id,places.displayName,places.location").get("places", [])
+    found = []
     for place in places:
         name = place.get("displayName", {}).get("text", "")
         if any(word in name.lower() for word in skip_words):
             continue
         p_lat, p_lng = place["location"]["latitude"], place["location"]["longitude"]
-        dist = haversine_m(lat, lng, p_lat, p_lng)
-        # Our own distance, not Google's order: a location bias ranks, it doesn't promise nearest-first.
-        if dist <= NEARBY_RADIUS_M and (best is None or dist < best["straight_m"]):
-            best = {"kind": kind, "name": name, "lat": p_lat, "lng": p_lng, "straight_m": dist}
-    return best
+        found.append({"id": place["id"], "kind": kind, "name": name, "lat": p_lat, "lng": p_lng,
+                      "straight_m": haversine_m(lat, lng, p_lat, p_lng)})
+    return found
 
 
 def load_highways() -> list[dict]:
@@ -682,8 +700,9 @@ def add_road_distances(key: str, lat: float, lng: float, rows: list[dict]) -> No
         print(f"Couldn't get road distances, keeping straight-line ones: {getattr(exc, 'detail', exc)}")
 
 
-def lookup_nearby(lat: float, lng: float) -> list[dict]:
-    """Nearest place of each kind to a pin, with straight-line and (when Google can route it) road distance.
+def lookup_nearby(lat: float, lng: float) -> tuple[list[dict], list[dict]]:
+    """Nearest place of each kind to a pin, with straight-line and (when Google can route it) road distance,
+    and every place the searches found, for the map's place dots.
 
     No key is a 400; a failed place search is a 502. Main roads and road distances are best effort.
     """
@@ -691,29 +710,42 @@ def lookup_nearby(lat: float, lng: float) -> list[dict]:
     if not key:
         raise HTTPException(400, f"No Google Maps key. Put it in {DATA_DIR / 'google-maps-key.txt'} "
                                  "or set GOOGLE_MAPS_API_KEY, then try again.")
-    nearest = {}  # kind -> its closest row across that kind's searches
-    for search in PLACE_SEARCHES:
-        row = nearest_place(key, lat, lng, search)
-        if row and (row["kind"] not in nearest or row["straight_m"] < nearest[row["kind"]]["straight_m"]):
-            nearest[row["kind"]] = row
-    rows = list(nearest.values())
+    found = [place for search in PLACE_SEARCHES for place in search_places(key, lat, lng, search)]
+    nearest = {}  # kind -> its closest place across that kind's searches
+    for place in found:
+        # Our own distance, not Google's order: a location bias ranks, it doesn't promise nearest-first or in range.
+        if place["straight_m"] <= NEARBY_RADIUS_M and (
+                place["kind"] not in nearest or place["straight_m"] < nearest[place["kind"]]["straight_m"]):
+            nearest[place["kind"]] = place
+    rows = [dict(place) for place in nearest.values()]  # copies: the road distances below belong to this pin only
     if highway := nearest_highway(lat, lng, load_highways()):
         rows.append(highway)
     for row in rows:
         row |= {"straight_m": round(row["straight_m"]), "road_m": None, "road_s": None}
     if rows:
         add_road_distances(key, lat, lng, rows)
-    return rows
+    return rows, found
 
 
 def refresh_nearby(flat_id: int) -> None:
-    """Look up a flat's nearby places and replace its rows. Network calls run outside db() so they hold no lock."""
+    """Look up a flat's nearby places, replace its rows and save every place found.
+
+    Network calls run outside db() so they hold no lock.
+    """
     with db() as con:
         flat = fetch_flat(con, flat_id)
     if flat["lat"] is None or flat["lng"] is None:
         raise HTTPException(422, "Set the flat's pin first.")
-    rows = lookup_nearby(flat["lat"], flat["lng"])
+    rows, found = lookup_nearby(flat["lat"], flat["lng"])
+    fetched_at = now()  # one stamp for the whole lookup, so its rows expire together
     with db() as con:
+        # Saved even if the pin moved meanwhile: the places exist wherever the flat is. Out-of-range results are
+        # kept too, they still belong on the map. A place two searches found keeps the later search's kind.
+        con.executemany(
+            "INSERT OR REPLACE INTO places (id, kind, name, lat, lng, fetched_at) "
+            "VALUES (:id, :kind, :name, :lat, :lng, :fetched_at)",
+            [{**place, "fetched_at": fetched_at} for place in found],
+        )
         now_flat = fetch_flat(con, flat_id)
         if (now_flat["lat"], now_flat["lng"]) != (flat["lat"], flat["lng"]):
             return  # the pin moved while we were asking Google; these rows describe the old spot
@@ -721,7 +753,7 @@ def refresh_nearby(flat_id: int) -> None:
         con.executemany(
             "INSERT INTO nearby (flat_id, kind, name, lat, lng, straight_m, road_m, road_s, fetched_at) "
             "VALUES (:flat_id, :kind, :name, :lat, :lng, :straight_m, :road_m, :road_s, :fetched_at)",
-            [{**row, "flat_id": flat_id, "fetched_at": now()} for row in rows],
+            [{**row, "flat_id": flat_id, "fetched_at": fetched_at} for row in rows],
         )
 
 
@@ -908,6 +940,13 @@ def update_nearby(flat_id: int):
     """Look up (or refresh) a flat's nearest hospital, park, derasar, mandir and main road, then return the flat."""
     refresh_nearby(flat_id)
     return get_flat(flat_id)
+
+
+@app.get("/api/places")
+def list_places():
+    """Every place the lookups found so far, for the map's place dots."""
+    with db() as con:
+        return [dict(row) for row in con.execute("SELECT kind, name, lat, lng FROM places")]
 
 
 @app.post("/api/flats/{flat_id}/open-folder")

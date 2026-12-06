@@ -2,7 +2,8 @@
 # requires-python = ">=3.11"
 # dependencies = ["fastapi>=0.115", "uvicorn>=0.30"]
 # ///
-"""Self-check for nearby places: nearest pick, mandir/derasar filter, highway distance, road distances, pin moves.
+"""Self-check for nearby places: nearest pick, mandir/derasar filter, highway distance, road distances, pin moves,
+saved places and the start-up clear-out of old Google data.
 
 Run: uv run test_nearby.py    # Google and Overpass are faked, nothing leaves the machine
 """
@@ -25,22 +26,22 @@ METRES_PER_DEG_LAT = 111194.93  # 2 * pi * 6371000 / 360
 # What the fake Places search returns per text query. Order is deliberately not nearest-first.
 PLACES = {
     "hospital": [
-        {"displayName": {"text": "Far Hospital"}, "location": {"latitude": 23.02, "longitude": 72.5}},
-        {"displayName": {"text": "Near Hospital"}, "location": {"latitude": 23.005, "longitude": 72.5}},
-        {"displayName": {"text": "Out Of Range"}, "location": {"latitude": 23.0001, "longitude": 72.6}},
+        {"id": "h-far", "displayName": {"text": "Far Hospital"}, "location": {"latitude": 23.02, "longitude": 72.5}},
+        {"id": "h-near", "displayName": {"text": "Near Hospital"}, "location": {"latitude": 23.005, "longitude": 72.5}},
+        {"id": "h-out", "displayName": {"text": "Out Of Range"}, "location": {"latitude": 23.0001, "longitude": 72.6}},
     ],
     "mandir": [
-        {"displayName": {"text": "Shri Mahavir JAIN Mandir"}, "location": {"latitude": 23.001, "longitude": 72.5}},
-        {"displayName": {"text": "Vasupujya Derasar"}, "location": {"latitude": 23.002, "longitude": 72.5}},
-        {"displayName": {"text": "Hanuman Mandir"}, "location": {"latitude": 23.01, "longitude": 72.5}},
+        {"id": "m-jain", "displayName": {"text": "Shri Mahavir JAIN Mandir"}, "location": {"latitude": 23.001, "longitude": 72.5}},
+        {"id": "d-vasupujya", "displayName": {"text": "Vasupujya Derasar"}, "location": {"latitude": 23.002, "longitude": 72.5}},
+        {"id": "m-hanuman", "displayName": {"text": "Hanuman Mandir"}, "location": {"latitude": 23.01, "longitude": 72.5}},
     ],
     # A Digambar temple is nearer but doesn't count; the upashray search's result counts but is farther.
     "Jain derasar": [
-        {"displayName": {"text": "Shri 1008 Neminath Digambar Jain Temple"}, "location": {"latitude": 23.0005, "longitude": 72.5}},
-        {"displayName": {"text": "Vasupujya Derasar"}, "location": {"latitude": 23.002, "longitude": 72.5}},
+        {"id": "d-digambar", "displayName": {"text": "Shri 1008 Neminath Digambar Jain Temple"}, "location": {"latitude": 23.0005, "longitude": 72.5}},
+        {"id": "d-vasupujya", "displayName": {"text": "Vasupujya Derasar"}, "location": {"latitude": 23.002, "longitude": 72.5}},
     ],
     "Jain upashray": [
-        {"displayName": {"text": "Sthanakvasi Jain Upashray"}, "location": {"latitude": 23.004, "longitude": 72.5}},
+        {"id": "d-upashray", "displayName": {"text": "Sthanakvasi Jain Upashray"}, "location": {"latitude": 23.004, "longitude": 72.5}},
     ],
     # "park" has no entry: Google leaves "places" out when nothing matched.
 }
@@ -147,7 +148,7 @@ def main() -> None:
         assert searches["mandir"]["includedType"] == "hindu_temple" and searches["mandir"]["strictTypeFiltering"]
         assert "includedType" not in searches["Jain derasar"], searches["Jain derasar"]
         assert searches["park"]["locationBias"]["circle"]["radius"] == app.NEARBY_RADIUS_M
-        assert net.calls[0][2]["X-Goog-FieldMask"] == "places.displayName,places.location"
+        assert net.calls[0][2]["X-Goog-FieldMask"] == "places.id,places.displayName,places.location"
 
         assert set(nearby) == {"hospital", "mandir", "derasar", "highway"}, nearby  # park found nothing
         assert nearby["hospital"]["name"] == "Near Hospital", nearby["hospital"]  # nearest, not first
@@ -164,6 +165,14 @@ def main() -> None:
         assert dests[3]["waypoint"]["location"]["latLng"] == {"latitude": nearby["highway"]["lat"],
                                                                "longitude": nearby["highway"]["lng"]}
         assert (Path(tmp) / "highways.json").exists()
+
+        # Every result that passed the name check is saved once, whatever its distance: the out-of-range hospital
+        # is in, the Digambar temple is out, and the derasar that two searches returned appears once, as a derasar.
+        saved = {(p["kind"], p["name"]) for p in app.list_places()}
+        assert saved == {("hospital", "Far Hospital"), ("hospital", "Near Hospital"), ("hospital", "Out Of Range"),
+                         ("mandir", "Hanuman Mandir"), ("derasar", "Vasupujya Derasar"),
+                         ("derasar", "Sthanakvasi Jain Upashray")}, saved
+        assert len(app.list_places()) == len(saved) and set(app.list_places()[0]) == {"kind", "name", "lat", "lng"}
 
         # The list endpoint: same per-kind shape, {} for the flat without a pin.
         listed = {f["id"]: f["nearby"] for f in app.list_flats()}
@@ -201,6 +210,17 @@ def main() -> None:
         nearby = app.update_nearby(1)["nearby"]
         assert "highway" not in nearby and "hospital" in nearby, nearby
         assert not (Path(tmp) / "highways.json").exists()
+
+        # A restart clears Google data older than GOOGLE_KEEP_DAYS and keeps the rest.
+        app.init()
+        assert app.get_flat(1)["nearby"] == nearby and len(app.list_places()) == len(saved)
+        old = (app.datetime.now() - app.timedelta(days=app.GOOGLE_KEEP_DAYS, minutes=1)).isoformat(timespec="seconds")
+        with app.db() as con:
+            con.execute("UPDATE nearby SET fetched_at = ? WHERE flat_id = 1", (old,))
+            con.execute("UPDATE places SET fetched_at = ? WHERE name = 'Far Hospital'", (old,))
+        app.init()
+        assert app.get_flat(1)["nearby"] == {}, app.get_flat(1)["nearby"]
+        assert {p["name"] for p in app.list_places()} == {name for _, name in saved} - {"Far Hospital"}
     print("ok, nearby places")
 
 
