@@ -34,7 +34,7 @@ The home page (`#/`) is for browsing. Each lead is a card that reads in the orde
 1. Price, and the rate per sq ft of full build.
 2. Carpet, full build, carpet %, BHK and floor.
 3. The first three photos, with a "+N" for the rest. A click opens the viewer on the whole gallery.
-4. Distance to the nearest hospital, highway, park, derasar and mandir. Hover a distance for the place name and drive time.
+4. Distance to the nearest hospital, main road, park, derasar and mandir. Hover a distance for the place name and drive time.
 5. Name, status, the next follow-up (red when overdue) and tags for a missing contact, Maps link or pin.
 
 "Sort by" orders the cards by next follow-up, price, rate, carpet area, carpet %, distance to any of the five places, or last update. Leads missing the sorted value always go last.
@@ -46,7 +46,7 @@ Flats, Follow-ups and Map share one filter bar, and the browser remembers it acr
 - Search matches flat name, society, area and contact.
 - Status, price, carpet area, full build, BHK, rate per sq ft, carpet %, area and source are tick lists.
 - "Has / missing" asks for leads that have, or lack, a contact, map pin, Maps link, photos, price, carpet area, full build area, nearby places or an open follow-up.
-- "Nearby" keeps leads with a hospital, highway, park, derasar or mandir within 500 m to 5 km.
+- "Nearby" keeps leads with a hospital, main road, park, derasar or mandir within 500 m to 5 km.
 
 Different filters combine with AND. Ticks inside one list combine with OR. So "55-60 L or 60-65 L, has photos, mandir within 2 km" is three clicks. Active filters show as chips you can remove one at a time, next to a count like "2 of 19 leads". The default hides Rejected leads, and Shortlisted doubles as a wishlist.
 
@@ -94,10 +94,10 @@ The bookmark exists because housing.com blocks requests from our server, so the 
 
 ### Nearby places
 
-For each pinned lead the app finds the nearest hospital, park, Jain derasar, mandir and highway, and how far each is by road.
+For each pinned lead the app finds the nearest hospital, park, Jain derasar, mandir and main road, and how far each is by road.
 
 - Hospitals, parks, derasars and mandirs come from Google's Places API. Road distance and drive time come from Google's Routes API. Each lookup sends that flat's coordinates to Google.
-- Highways come from OpenStreetMap. The app downloads Ahmedabad's motorway and trunk roads once into `~/FlatHunt/highways.json` and measures against them locally.
+- Main roads come from OpenStreetMap. That covers the national highways and the ring road, plus city arteries such as Satellite Road, 132 Ft Ring Road and Ashram Road. The app downloads them once into `~/FlatHunt/highways.json` and measures against them locally. Delete that file to download a fresh copy.
 - A lookup runs when a lead is saved with a new pin, from the flat page's button, or for every lead on screen that lacks one through "Look up nearby places for N leads" on the Flats page. Results are stored, so each flat costs one lookup until its pin moves.
 - A lookup searches 5 km out. A kind with nothing in range shows "-".
 

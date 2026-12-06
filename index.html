@@ -257,7 +257,8 @@ const METRICS = {
     bins: [[55, 'under 55%'], [60, '55-60%'], [65, '60-65%'], [70, '65-70%'], [Infinity, '70%+']]},
 };
 // Nearby place kinds in the owner's order of interest. Keys match NEARBY_KINDS in app.py.
-const NEARBY = [['hospital', 'Hospital'], ['highway', 'Highway'], ['park', 'Park'], ['derasar', 'Derasar'], ['mandir', 'Mandir']];
+// "highway" is the nearest main road of any size, a national highway or a city artery, hence its label.
+const NEARBY = [['hospital', 'Hospital'], ['highway', 'Main road'], ['park', 'Park'], ['derasar', 'Derasar'], ['mandir', 'Mandir']];
 const NEAR_LIMITS = [500, 1000, 2000, 3000, 5000];  // "Nearby within" choices in metres; the server searches 5 km out
 // What the "Has / missing" filter can test: key -> [label, does this flat have it].
 const HAS = {
@@ -490,10 +491,13 @@ function isDefaultFilters() {
   return withoutSort(filters) === withoutSort(defaultFilters());
 }
 
-/** Distance to the nearest place of a kind: by road when Google could route it, else straight line. Null when none. */
+/** Distance to the nearest place of a kind: by road when Google could route it, else straight line. Null when none.
+ *  The main road is always straight line: Google routes to one carriageway of it, so a flat standing on
+ *  Satellite Road gets a 1 km drive to "reach" the road it is already on. */
 function nearDist(f, kind) {
   const p = f.nearby?.[kind];
-  return p ? p.road_m ?? p.straight_m : null;
+  if (!p) return null;
+  return kind === 'highway' ? p.straight_m : p.road_m ?? p.straight_m;
 }
 
 /**
@@ -718,8 +722,10 @@ function nearbyGrid(f) {
   const cells = NEARBY.map(([kind, label]) => {
     const p = f.nearby[kind];
     if (!p) return `<span title="Nothing found nearby"><b>${label}</b>-</span>`;
-    const tip = [p.name, p.road_s != null && `${fmtMins(p.road_s)} drive`, p.road_m == null && 'straight-line distance'].filter(Boolean).join(', ');
-    return `<span title="${esc(tip)}"><b>${label}</b>${fmtDist(p.road_m ?? p.straight_m)}${p.road_m == null ? '<i>straight line</i>' : ''}</span>`;
+    const byRoad = kind !== 'highway' && p.road_m != null;  // see nearDist for why the main road never is
+    const tip = [p.name, byRoad && p.road_s != null && `${fmtMins(p.road_s)} drive`, !byRoad && 'straight-line distance'].filter(Boolean).join(', ');
+    // The main road cell carries no "straight line" marker: it would sit on every card and say nothing new.
+    return `<span title="${esc(tip)}"><b>${label}</b>${fmtDist(nearDist(f, kind))}${byRoad || kind === 'highway' ? '' : '<i>straight line</i>'}</span>`;
   });
   return `<div class="near">${cells.join('')}</div>`;
 }
@@ -897,7 +903,7 @@ function drawFollowUps() {
 function filterSelfCheck() {
   const flat = {id: 1, name: 'B-702', society: 'Shivalik Skyz', area: 'Bopal', contact: 'Ramesh', status: 'New', source: 'Seller',
     price_lakh: 57, carpet_sqft: 700, full_build_sqft: 1100, bhk: 2, lat: 23, lng: 72.5, maps_link: '', photos: [], open_follow_ups: 1,
-    nearby: {hospital: {straight_m: 800, road_m: 1500}, park: {straight_m: 300, road_m: null}}};
+    nearby: {hospital: {straight_m: 800, road_m: 1500}, park: {straight_m: 300, road_m: null}, highway: {straight_m: 6, road_m: 1019}}};
   const st = (over) => ({...defaultFilters(), ...over});
   const cases = [
     ['the default keeps a New lead', st({}), true],
@@ -913,6 +919,7 @@ function filterSelfCheck() {
     ['road distance wins over straight line', st({near: {hospital: 1000}}), false],
     ['straight line when there is no road distance', st({near: {park: 500}}), true],
     ['a kind not found fails a distance limit', st({near: {derasar: 5000}}), false],
+    ['the main road counts in a straight line, whatever the drive', st({near: {highway: 500}}), true],
   ];
   for (const [name, state, want] of cases) if (passes(flat, state) !== want) throw new Error(`filterSelfCheck failed: ${name}`);
   const noPrice = {...flat, id: 2, price_lakh: null};

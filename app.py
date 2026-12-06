@@ -7,7 +7,8 @@
 Serves the single-page UI, a small JSON API, and photos and videos straight from disk,
 filed as photos/<source>/<price band>/<area>/<society>/<flat name> #<id>/.
 On macOS, follow-ups are mirrored into the "Flat Hunt" list in Apple Reminders, and ticks or moved days
-can be pulled back. Pinned flats get their nearest hospital, park, derasar, mandir and highway via Google.
+can be pulled back. Pinned flats get their nearest hospital, park, derasar and mandir via Google,
+and their nearest main road via OpenStreetMap.
 Run with `uv run app.py`, or `./start.sh` to also open Firefox.
 """
 
@@ -594,15 +595,18 @@ def nearest_place(key: str, lat: float, lng: float, search: tuple) -> dict | Non
 
 
 def load_highways() -> list[dict]:
-    """Motorway and trunk roads around Ahmedabad as [{name, points: [[lat, lng], ...]}], [] if unavailable.
+    """Main roads around Ahmedabad as [{name, points: [[lat, lng], ...]}], [] if unavailable.
 
+    "Main road" is OpenStreetMap's motorway, trunk, primary and secondary classes: what matters to the owner is
+    the nearest big road, and city arteries like Satellite Road are only "secondary" there. The kind keeps its
+    first name, "highway", in the database and API.
     Fetched once from OpenStreetMap's Overpass API into DATA_DIR/highways.json. Delete that file to refetch.
     """
     path = DATA_DIR / "highways.json"
     if path.exists():
         return json.loads(path.read_text())
     south, west, north, east = HIGHWAY_BBOX
-    query = f'[out:json][timeout:60];way["highway"~"^(motorway|trunk)$"]({south},{west},{north},{east});out tags geom;'
+    query = f'[out:json][timeout:60];way["highway"~"^(motorway|trunk|primary|secondary)$"]({south},{west},{north},{east});out tags geom;'
     ways = None
     for url in OVERPASS_URLS:
         try:
@@ -610,13 +614,13 @@ def load_highways() -> list[dict]:
             ways = json.loads(reply)["elements"]
             break
         except (OSError, ValueError, LookupError) as exc:
-            print(f"Couldn't fetch highways from {urlparse(url).hostname}: {exc}")
+            print(f"Couldn't fetch main roads from {urlparse(url).hostname}: {exc}")
     if ways is None:  # nothing saved, so the next lookup tries again
         return []
     def label(tags: dict) -> str:
         """Name plus road number: a bare "ISKCON Flyover" doesn't say it's the SG Highway, "(NH147)" does."""
         name, ref = tags.get("name"), tags.get("ref")
-        return f"{name} ({ref})" if name and ref else name or ref or "Highway"
+        return f"{name} ({ref})" if name and ref else name or ref or "Unnamed main road"
 
     roads = [{"name": label(w.get("tags", {})), "points": [[g["lat"], g["lon"]] for g in w["geometry"]]}
              for w in ways if w.get("geometry")]
@@ -626,10 +630,10 @@ def load_highways() -> list[dict]:
 
 
 def nearest_highway(lat: float, lng: float, roads: list[dict]) -> dict | None:
-    """The closest point on any highway segment to the pin, as a nearby row, or None with no roads.
+    """The closest point on any main road segment to the pin, as a nearby row, or None with no roads.
 
     Projects onto a flat plane around the pin (x east, y north, metres). Within a city that is off by
-    well under a metre per kilometre, plenty for "how far is the highway".
+    well under a metre per kilometre, plenty for "how far is the main road".
     """
     per_deg_lat = math.radians(1) * EARTH_RADIUS_M
     per_deg_lng = per_deg_lat * math.cos(math.radians(lat))
@@ -672,7 +676,7 @@ def add_road_distances(key: str, lat: float, lng: float, rows: list[dict]) -> No
 def lookup_nearby(lat: float, lng: float) -> list[dict]:
     """Nearest place of each kind to a pin, with straight-line and (when Google can route it) road distance.
 
-    No key is a 400; a failed place search is a 502. Highways and road distances are best effort.
+    No key is a 400; a failed place search is a 502. Main roads and road distances are best effort.
     """
     key = google_key()
     if not key:
@@ -887,7 +891,7 @@ def pull_reminders():
 
 @app.post("/api/flats/{flat_id}/nearby")
 def update_nearby(flat_id: int):
-    """Look up (or refresh) a flat's nearest hospital, park, derasar, mandir and highway, then return the flat."""
+    """Look up (or refresh) a flat's nearest hospital, park, derasar, mandir and main road, then return the flat."""
     refresh_nearby(flat_id)
     return get_flat(flat_id)
 
