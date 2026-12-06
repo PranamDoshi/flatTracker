@@ -132,6 +132,8 @@
   .chip { font: inherit; font-size: 12px; padding: 1px 8px; border: 1px solid #9ec5fe; border-radius: 12px; background: #eef4ff; color: #0a366c; cursor: pointer; }
   .chip:hover { background: #dbe7fb; }
   .link { font: inherit; padding: 0; border: 0; background: none; color: #1f4e8c; text-decoration: underline; cursor: pointer; }
+  .stale { background: #fff4e6; border-left: 3px solid #e08a1e; padding: 6px 10px; margin: 0 0 12px; }
+  .place-toggles label { display: inline-flex; align-items: center; gap: 4px; }
   .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 12px; }
   /* Flats page cards, in the owner's order of interest: price, sizes, photos, nearby, then who and when. */
   .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; }
@@ -259,6 +261,11 @@ const METRICS = {
 // Nearby place kinds in the owner's order of interest. Keys match NEARBY_KINDS in app.py.
 // "highway" is the nearest main road of any size, a national highway or a city artery, hence its label.
 const NEARBY = [['hospital', 'Hospital'], ['highway', 'Main road'], ['park', 'Park'], ['derasar', 'Derasar'], ['mandir', 'Mandir']];
+const KEEP_DAYS = 30;  // the server clears Google data this old at its next start; keep in sync with GOOGLE_KEEP_DAYS in app.py
+// Dot colour of each kind of saved place on the map. Main roads aren't here: they're already drawn on the tiles.
+// Small dots with a dark rim, so they don't read as lead pins, which are larger with a white rim.
+const PLACE_COLORS = {hospital: '#e03131', park: '#0ca678', derasar: '#fcc419', mandir: '#9c36b5'};
+const PLACES_KEY = 'flatTracker.places';  // localStorage key of the kinds ticked on the map
 const NEAR_LIMITS = [500, 1000, 2000, 3000, 5000];  // "Nearby within" choices in metres; the server searches 5 km out
 // What the "Has / missing" filter can test: key -> [label, does this flat have it].
 const HAS = {
@@ -296,6 +303,8 @@ const importer = document.getElementById('importer');
 const importForm = document.getElementById('import-form');
 const menuHandlers = {};            // hover menu name -> function called with the picked value
 let filters = loadFilters();        // filter and sort state shared by Flats, Follow-ups and Map, kept in localStorage
+let allPlaces = [];                 // the last /api/places response: every place the lookups found
+let shownPlaces = JSON.parse(localStorage.getItem(PLACES_KEY) || '[]');  // kinds of place ticked on the map
 let allFlats = [];                  // the last /api/flats response; list pages filter it in the browser
 let redraw = null;                  // the current list page's redraw after a filter change; null on other pages
 let bulkNote = '';                  // progress or error of the bulk nearby lookup, shown beside its button
@@ -759,8 +768,19 @@ function leadCard(f) {
   </article>`;
 }
 
-/** Pinned leads without nearby data, which the bulk button looks up. */
-const bulkTargets = (flats) => flats.filter((f) => f.lat != null && !Object.keys(f.nearby).length);
+/** Pinned leads, which the bulk button looks up whether or not they already have nearby data. */
+const bulkTargets = (flats) => flats.filter((f) => f.lat != null);
+
+/** Whether a lead needs a nearby lookup: pinned, still in play, and never looked up or cleared for age at the last start. */
+const needsLookup = (f) => f.status !== 'Rejected' && f.lat != null && !Object.keys(f.nearby).length;
+
+/** The Flats page notice for leads that need a lookup, with a link that filters down to exactly them. */
+function staleHtml() {
+  const n = allFlats.filter(needsLookup).length;
+  return n ? `<p class="stale">${n} pinned lead${n === 1 ? ' has' : 's have'} no nearby places: never looked up, or cleared
+    because the data was over ${KEEP_DAYS} days old. <button type="button" class="link" id="show-stale">Show ${n === 1 ? 'it' : 'them'}</button>,
+    then press the look up button.</p>` : '';
+}
 
 /** The bulk lookup button (when there is anything to look up) and its progress or error line. */
 const bulkHtml = (n) => `${n ? `<button type="button" id="bulk-go">Look up nearby places for ${n} lead${n === 1 ? '' : 's'}</button> ` : ''}
@@ -782,9 +802,15 @@ async function renderLeads() {
   view.innerHTML = `${FILTER_SHELL}
     <div class="toolbar"><span>Sort by</span>${menu('sort', sortOptions, filters.sort, (v) => { filters.sort = v; applyFilters(); })}
       <button type="button" id="sort-dir"></button><span class="spacer"></span><span id="bulk"></span></div>
-    <div id="results"></div>`;
+    <div id="stale"></div><div id="results"></div>`;
   document.getElementById('sort-dir').onclick = () => { filters.desc = !filters.desc; applyFilters(); };
   document.getElementById('bulk').onclick = (e) => { if (e.target.id === 'bulk-go') bulkNearby(); };
+  document.getElementById('stale').onclick = (e) => {
+    if (e.target.id !== 'show-stale') return;
+    // The default filters hide Rejected leads, which needsLookup leaves out too, so the count and the list agree.
+    filters = {...defaultFilters(), has: {pin: 'yes', nearby: 'no'}, sort: filters.sort, desc: filters.desc};
+    mountFilters(drawLeads);
+  };
   mountFilters(drawLeads);
 }
 
@@ -793,15 +819,19 @@ function drawLeads() {
   const shown = sortFlats(allFlats.filter((f) => passes(f, filters)), filters.sort, filters.desc);
   document.getElementById('sort-dir').textContent = sortDirLabel();
   if (!bulkBusy) document.getElementById('bulk').innerHTML = bulkHtml(bulkTargets(shown).length);
+  document.getElementById('stale').innerHTML = staleHtml();
   document.getElementById('results').innerHTML = shown.length ? `<div class="cards">${shown.map(leadCard).join('')}</div>`
     : allFlats.length ? '<p>No leads match these filters. <button type="button" class="link" data-clear>Clear filters</button></p>'
     : '<p>No leads yet. Use "+ Add lead" to add one.</p>';
 }
 
-/** Look up nearby places for each shown pinned lead that has none, one request at a time, stopping at the first error.
- *  The error stays beside the button rather than in an alert. */
+/** Look up nearby places for every shown pinned lead, one request at a time, stopping at the first error.
+ *  Leads that already have data are looked up again, which restarts their KEEP_DAYS-day clock; that costs Google
+ *  calls, so it asks first. The error stays beside the button rather than in an alert. */
 async function bulkNearby() {
   const targets = bulkTargets(allFlats.filter((f) => passes(f, filters)));
+  const have = targets.filter((f) => Object.keys(f.nearby).length).length;
+  if (have && !confirm(`${have} of these ${targets.length} leads already have nearby places. Look up all ${targets.length} again?`)) return;
   const note = (text, failed = false) => {
     bulkNote = text;
     bulkFailed = failed;
@@ -1001,13 +1031,35 @@ function buildingMarker(group) {
   return marker;
 }
 
-/** Every pinned lead that passes the filters on one map, grouped by building, coloured by the "Colour by" choice.
- *  Nearby places are text in the hover card only: they come from Google and must not be plotted on OSM tiles. */
+/** The map's "Places found" row: a tick box per kind with its dot colour and how many are saved. */
+function placeTogglesHtml() {
+  if (!allPlaces.length) return '<span class="hint">No places saved yet. They appear here after a nearby lookup.</span>';
+  return NEARBY.filter(([kind]) => PLACE_COLORS[kind]).map(([kind, label]) => `<label><input type="checkbox" data-kind="${kind}"
+    ${shownPlaces.includes(kind) ? 'checked' : ''}><i class="dot" style="background:${PLACE_COLORS[kind]}"></i>${label}
+    (${allPlaces.filter((p) => p.kind === kind).length})</label>`).join('');
+}
+
+/** Redraw the dots of every saved place whose kind is ticked. They ignore the lead filters: a derasar is there
+ *  whichever leads are on screen. */
+function drawPlaces(layer, renderer) {
+  const labels = Object.fromEntries(NEARBY);
+  layer.clearLayers();
+  for (const p of allPlaces) {
+    if (!shownPlaces.includes(p.kind)) continue;
+    L.circleMarker([p.lat, p.lng], {renderer, radius: 4, color: '#333', weight: 1, fillColor: PLACE_COLORS[p.kind], fillOpacity: 0.9})
+      .bindTooltip(`${labels[p.kind]}: ${esc(p.name)}`).addTo(layer);
+  }
+}
+
+/** Every pinned lead that passes the filters on one map, grouped by building, coloured by the "Colour by" choice,
+ *  plus optional dots for the places the nearby lookups found. Those come from Google and sit on OSM tiles,
+ *  which Google's terms don't allow: the owner chose that knowingly for this private, short-lived app. */
 async function renderMap() {
-  allFlats = await api('/api/flats');
+  [allFlats, allPlaces] = await Promise.all([api('/api/flats'), api('/api/places')]);
   const options = [['status', 'Status'], ...Object.entries(METRICS).map(([key, m]) => [key, m.label])];
   view.innerHTML = `${FILTER_SHELL}<div class="legend"><span>Colour by</span>${menu('color-by', options, colorBy, (v) => { colorBy = v; redraw(); })}
     <span class="legend" id="legend"></span><span id="unpinned"></span></div>
+    <div class="legend place-toggles" id="place-toggles"><span>Places found</span>${placeTogglesHtml()}</div>
     <div class="map-wrap"><div id="map" class="map-full"></div><div id="card" class="card"></div></div>`;
   card = document.getElementById('card');
   card.onmouseenter = () => clearTimeout(hideTimer);
@@ -1015,6 +1067,16 @@ async function renderMap() {
   activeMap = baseMap('map', AHMEDABAD, 12);
   activeMap.on('movestart zoomstart', hideCard);  // the card is placed for where the icon was
   new ResizeObserver(() => activeMap?.invalidateSize()).observe(document.getElementById('map'));  // the filter rows can wrap
+  // Place dots go on a canvas (there can be a thousand of them), in the pane below the lead pins.
+  const placeLayer = L.layerGroup().addTo(activeMap);
+  const canvas = L.canvas();
+  drawPlaces(placeLayer, canvas);
+  document.getElementById('place-toggles').onchange = (e) => {
+    const kind = e.target.dataset.kind;
+    shownPlaces = e.target.checked ? [...shownPlaces, kind] : shownPlaces.filter((k) => k !== kind);
+    localStorage.setItem(PLACES_KEY, JSON.stringify(shownPlaces));
+    drawPlaces(placeLayer, canvas);
+  };
   const layer = L.layerGroup().addTo(activeMap);
   // Filter and colour changes redraw markers in place, so the map keeps its zoom and position.
   mountFilters(() => drawMap(layer));
@@ -1107,7 +1169,7 @@ function nearbySection(f) {
   const table = found.length ? `<table class="nearby"><thead><tr><th></th><th>Nearest</th><th>Straight line</th><th>By road</th>
     <th>Drive</th></tr></thead><tbody>${rows}</tbody></table>` : '';
   return `<h2>Nearby <button type="button" id="nearby-go">${found.length ? 'Refresh' : 'Look up nearby'}</button></h2>
-    <p id="nearby-msg" class="hint">${fetched ? `Looked up ${esc(fetched.replace('T', ' ').slice(0, 16))}` : 'Not looked up yet.'}</p>${table}`;
+    <p id="nearby-msg" class="hint">${fetched ? `Looked up ${esc(fetched.replace('T', ' ').slice(0, 16))}. Cleared at the first start after ${KEEP_DAYS} days, so refresh before then to keep it.` : 'Not looked up yet.'}</p>${table}`;
 }
 
 /** Wire the flat page's nearby lookup button. Errors (no pin, no Google key, Google failing) show in the section, not an alert. */
