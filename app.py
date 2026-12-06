@@ -75,14 +75,23 @@ COORD_PATTERNS = (
 NEARBY_KINDS = ("hospital", "park", "derasar", "mandir", "highway")
 NEARBY_FIELDS = ("name", "lat", "lng", "straight_m", "road_m", "road_s", "fetched_at")  # what the API returns per kind
 NEARBY_RADIUS_M = 5000  # places further than this from the pin don't count
+# For the owner only Shwetambar derasars and Sthanakvasi upashrays count as "derasar". These words in a name
+# mean a Digambar temple or a Jain dining hall instead.
+# ponytail: name check only. A Digambar temple named just "Jain Mandir" still counts, since Google has no
+# field for the sect; a per-place allow or block list would fix that, if it ever shows up.
+NOT_DERASAR = ("digambar", "digamber", "દિગંબર", "दिगंबर", "bhojanshala")
 # (kind, text query, Google place type or None, words that disqualify a result's name). Tune a search here.
+# A kind may have several searches; the nearest result across them wins.
 PLACE_SEARCHES = (
     ("hospital", "hospital", "hospital", ()),
     ("park", "park", "park", ()),
     # ponytail: name check only. A Jain temple whose name lacks "jain" and "derasar" still counts as a mandir;
     # checking each result's types would catch it, if that ever matters.
     ("mandir", "mandir", "hindu_temple", ("jain", "derasar")),
-    ("derasar", "Jain derasar", None, ()),  # Google has no Jain temple type, so the text query does the work
+    # Google has no Jain temple type, so the text queries do the work. Two of them: the derasar query alone
+    # leaves out upashrays that the upashray query finds.
+    ("derasar", "Jain derasar", None, NOT_DERASAR),
+    ("derasar", "Jain upashray", None, NOT_DERASAR),
 )
 PLACES_URL = "https://places.googleapis.com/v1/places:searchText"
 ROUTES_URL = "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
@@ -576,7 +585,7 @@ def nearest_place(key: str, lat: float, lng: float, search: tuple) -> dict | Non
         "textQuery": query,
         "locationBias": {"circle": {"center": {"latitude": lat, "longitude": lng}, "radius": NEARBY_RADIUS_M}},
         "rankPreference": "DISTANCE",
-        "pageSize": 5,
+        "pageSize": 20,  # the most Google gives, at no extra cost: skip words can reject the first several
     }
     if place_type:
         body |= {"includedType": place_type, "strictTypeFiltering": True}
@@ -682,7 +691,12 @@ def lookup_nearby(lat: float, lng: float) -> list[dict]:
     if not key:
         raise HTTPException(400, f"No Google Maps key. Put it in {DATA_DIR / 'google-maps-key.txt'} "
                                  "or set GOOGLE_MAPS_API_KEY, then try again.")
-    rows = [row for search in PLACE_SEARCHES if (row := nearest_place(key, lat, lng, search))]
+    nearest = {}  # kind -> its closest row across that kind's searches
+    for search in PLACE_SEARCHES:
+        row = nearest_place(key, lat, lng, search)
+        if row and (row["kind"] not in nearest or row["straight_m"] < nearest[row["kind"]]["straight_m"]):
+            nearest[row["kind"]] = row
+    rows = list(nearest.values())
     if highway := nearest_highway(lat, lng, load_highways()):
         rows.append(highway)
     for row in rows:

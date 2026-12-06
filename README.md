@@ -94,14 +94,14 @@ The bookmark exists because housing.com blocks requests from our server, so the 
 
 ### Nearby places
 
-For each pinned lead the app finds the nearest hospital, park, Jain derasar, mandir and main road, and how far each is by road.
+For each pinned lead the app finds the nearest hospital, park, derasar, mandir and main road, and how far each is by road.
 
-- Hospitals, parks, derasars and mandirs come from Google's Places API. Road distance and drive time come from Google's Routes API. Each lookup sends that flat's coordinates to Google.
+- Hospitals, parks, derasars and mandirs come from Google's Places API. "Derasar" means the nearest Shwetambar derasar or Sthanakvasi upashray. Places with Digambar in the name are skipped. Road distance and drive time come from Google's Routes API. Each lookup sends that flat's coordinates to Google.
 - Main roads come from OpenStreetMap. That covers the national highways and the ring road, plus city arteries such as Satellite Road, 132 Ft Ring Road and Ashram Road. The app downloads them once into `~/FlatHunt/highways.json` and measures against them locally. Delete that file to download a fresh copy.
 - A lookup runs when a lead is saved with a new pin, from the flat page's button, or for every lead on screen that lacks one through "Look up nearby places for N leads" on the Flats page. Results are stored, so each flat costs one lookup until its pin moves.
 - A lookup searches 5 km out. A kind with nothing in range shows "-".
 
-The Google key goes in `~/FlatHunt/google-maps-key.txt`, one line, or in a `GOOGLE_MAPS_API_KEY` environment variable. The key's Cloud project needs "Places API (New)" and "Routes API" enabled and a billing account linked. One flat takes about 4 searches and 5 route elements, far inside Google's monthly free allowance for personal use. Without a key everything else still works and the lookup buttons say what's missing.
+The Google key goes in `~/FlatHunt/google-maps-key.txt`, one line, or in a `GOOGLE_MAPS_API_KEY` environment variable. The key's Cloud project needs "Places API (New)" and "Routes API" enabled and a billing account linked. One flat takes 5 searches and 5 route elements, far inside Google's monthly free allowance for personal use. Without a key everything else still works and the lookup buttons say what's missing.
 
 Place names and distances appear as text only. Google's places are never drawn on the OpenStreetMap map.
 

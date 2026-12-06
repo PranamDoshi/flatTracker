@@ -34,8 +34,13 @@ PLACES = {
         {"displayName": {"text": "Vasupujya Derasar"}, "location": {"latitude": 23.002, "longitude": 72.5}},
         {"displayName": {"text": "Hanuman Mandir"}, "location": {"latitude": 23.01, "longitude": 72.5}},
     ],
+    # A Digambar temple is nearer but doesn't count; the upashray search's result counts but is farther.
     "Jain derasar": [
+        {"displayName": {"text": "Shri 1008 Neminath Digambar Jain Temple"}, "location": {"latitude": 23.0005, "longitude": 72.5}},
         {"displayName": {"text": "Vasupujya Derasar"}, "location": {"latitude": 23.002, "longitude": 72.5}},
+    ],
+    "Jain upashray": [
+        {"displayName": {"text": "Sthanakvasi Jain Upashray"}, "location": {"latitude": 23.004, "longitude": 72.5}},
     ],
     # "park" has no entry: Google leaves "places" out when nothing matched.
 }
@@ -134,10 +139,10 @@ def main() -> None:
         except HTTPException as exc:
             assert exc.status_code == 422
 
-        # With a key: one search per kind, Overpass once, one route matrix.
+        # With a key: one search per PLACE_SEARCHES entry (derasar has two), Overpass once, one route matrix.
         (Path(tmp) / "google-maps-key.txt").write_text(" test-key\n")
         nearby = app.update_nearby(1)["nearby"]
-        assert net.hosts() == ["places.googleapis.com"] * 4 + ["overpass-api.de", "routes.googleapis.com"], net.hosts()
+        assert net.hosts() == ["places.googleapis.com"] * 5 + ["overpass-api.de", "routes.googleapis.com"], net.hosts()
         searches = {json.loads(d)["textQuery"]: json.loads(d) for u, d, _ in net.calls if u == app.PLACES_URL}
         assert searches["mandir"]["includedType"] == "hindu_temple" and searches["mandir"]["strictTypeFiltering"]
         assert "includedType" not in searches["Jain derasar"], searches["Jain derasar"]
@@ -147,7 +152,7 @@ def main() -> None:
         assert set(nearby) == {"hospital", "mandir", "derasar", "highway"}, nearby  # park found nothing
         assert nearby["hospital"]["name"] == "Near Hospital", nearby["hospital"]  # nearest, not first
         assert nearby["mandir"]["name"] == "Hanuman Mandir", nearby["mandir"]  # Jain names filtered out
-        assert nearby["derasar"]["name"] == "Vasupujya Derasar"
+        assert nearby["derasar"]["name"] == "Vasupujya Derasar", nearby["derasar"]  # not Digambar, nearer than the upashray
         assert nearby["highway"]["name"] == "SP Ring Road" and nearby["highway"]["straight_m"] == 1112, nearby["highway"]
         assert nearby["hospital"]["straight_m"] == 556, nearby["hospital"]
         # Road distances land on the right kinds, including the cell without destinationIndex.
@@ -187,8 +192,8 @@ def main() -> None:
         moved = app.update_flat(1, app.FlatPatch(lat=23.03))
         assert moved["lat"] == 23.03 and moved["nearby"] == {}, moved["nearby"]
         app.update_flat(1, app.FlatPatch(name="B-703"))  # an edit that leaves the pin alone triggers no lookup
-        # 1 failed search for the 502 check, 4 for the routes check, 1 failed refresh after the move, none since.
-        assert net.hosts().count("places.googleapis.com") == 6, net.hosts()
+        # 1 failed search for the 502 check, 5 for the routes check, 1 failed refresh after the move, none since.
+        assert net.hosts().count("places.googleapis.com") == 7, net.hosts()
 
         # Overpass down: the lookup carries on without a highway, and doesn't save an empty file.
         (Path(tmp) / "highways.json").unlink()
