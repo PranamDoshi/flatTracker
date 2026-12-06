@@ -18,6 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import urllib.request
+import uuid
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -270,14 +271,31 @@ def photo_rel_path(flat: dict) -> str:
     ))
 
 
+def _remove_if_empty_dir(folder: Path) -> bool:
+    """Remove folder if it exists and holds nothing other than Finder's .DS_Store."""
+    if not folder.is_dir() or any(p.name != ".DS_Store" for p in folder.iterdir()):
+        return False
+    (folder / ".DS_Store").unlink(missing_ok=True)
+    folder.rmdir()
+    return True
+
+
 def prune_empty_parents(folder: Path) -> None:
     """Remove folders a move left empty, walking up to (not including) PHOTOS_DIR."""
-    while folder != PHOTOS_DIR and PHOTOS_DIR in folder.parents and folder.is_dir():
-        if any(p.name != ".DS_Store" for p in folder.iterdir()):  # Finder drops .DS_Store in viewed folders
-            return
-        (folder / ".DS_Store").unlink(missing_ok=True)
-        folder.rmdir()
+    while folder != PHOTOS_DIR and PHOTOS_DIR in folder.parents and _remove_if_empty_dir(folder):
         folder = folder.parent
+
+
+def _move_dir_contents(src: Path, dst: Path) -> None:
+    """Move all saved items from src into an existing dst without overwriting collisions."""
+    items = [p for p in src.iterdir() if p.name != ".DS_Store"]
+    for item in items:
+        if (dst / item.name).exists():
+            raise FileExistsError(f"Destination already contains {dst / item.name}")
+    for item in items:
+        shutil.move(item, dst / item.name)
+    (src / ".DS_Store").unlink(missing_ok=True)
+    src.rmdir()
 
 
 def sync_photo_dir(con: sqlite3.Connection, flat: dict) -> None:
@@ -290,12 +308,23 @@ def sync_photo_dir(con: sqlite3.Connection, flat: dict) -> None:
     current = flat["photo_dir"] or str(flat["id"])  # flats from before this layout used photos/<id>
     src, dst = PHOTOS_DIR / current, PHOTOS_DIR / target
     if current != target and src.is_dir():
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        # samefile is true for a case-only rename ("bopal" -> "Bopal") on macOS's case-insensitive disk.
-        if dst.exists() and not src.samefile(dst):
-            dst.rmdir()  # an empty leftover; raises if it holds files, so nothing is overwritten
-        shutil.move(src, dst)  # shutil handles the case-only rename too
-        prune_empty_parents(src.parent)
+        # Stage outside src's parent tree first so case-only ancestor renames on macOS
+        # (e.g. "bopal" -> "Bopal") can prune the old casing and recreate the new one.
+        staging = PHOTOS_DIR / f".moving-{flat['id']}-{uuid.uuid4().hex[:8]}"
+        shutil.move(src, staging)
+        try:
+            prune_empty_parents(src.parent)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            _remove_if_empty_dir(dst)  # clear an empty or .DS_Store-only target leftover
+            if dst.exists():
+                _move_dir_contents(staging, dst)
+            else:
+                shutil.move(staging, dst)
+        except Exception:
+            if staging.exists() and not src.exists():
+                src.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(staging, src)
+            raise
     dst.mkdir(parents=True, exist_ok=True)
     if flat["photo_dir"] != target:
         con.execute("UPDATE flats SET photo_dir = ? WHERE id = ?", (target, flat["id"]))

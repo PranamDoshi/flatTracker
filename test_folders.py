@@ -45,15 +45,25 @@ def main() -> None:
         assert photo(1).exists()
         assert not (app.PHOTOS_DIR / "Broker (WhatsApp)/50-55 L").exists(), "empty old branch should be pruned"
 
-        app.update_flat(1, app.FlatPatch(area="Bopal"))  # case-only change: a no-op rename on macOS
+        app.update_flat(1, app.FlatPatch(area="Bopal"))  # case-only ancestor change: macOS folder casing updates too
         assert photo(1).exists()
+        assert "Bopal" in [p.name for p in (app.PHOTOS_DIR / "Broker (WhatsApp)/55-60 L").iterdir()]
         assert app.get_flat(1)["photos"] == ["/photos/Broker%20%28WhatsApp%29/55-60%20L/Bopal/Shivalik-Skyz/B-702%20%231/a.jpg"]
 
         # Videos are listed next to photos; other files and macOS ._ companions are not. The map gets the same list.
-        for name in ("walk.MOV", "brochure.pdf", "._walk.MOV"):
+        for name in ("walk.MOV", "brochure.pdf", "._walk.MOV", ".DS_Store"):
             (photo(1).parent / name).write_bytes(b"x")
         assert [u.rsplit("/", 1)[1] for u in app.get_flat(1)["photos"]] == ["a.jpg", "walk.MOV"]
         assert app.list_flats()[0]["photos"] == app.get_flat(1)["photos"]
+
+        # Changing apartment name, society, and area moves all photos & videos and deletes the old branch (even with .DS_Store).
+        old_branch = app.PHOTOS_DIR / "Broker (WhatsApp)/55-60 L/Bopal"
+        (old_branch / ".DS_Store").write_bytes(b"x")
+        app.update_flat(1, app.FlatPatch(name="A-101", society="Gala Haven", area="South Bopal"))
+        new_folder = app.PHOTOS_DIR / "Broker (WhatsApp)/55-60 L/South Bopal/Gala Haven/A-101 #1"
+        assert (new_folder / "a.jpg").exists() and (new_folder / "walk.MOV").exists()
+        assert not old_branch.exists(), "old area/society/flat branch should be deleted after moving"
+        assert app.get_flat(1)["photo_dir"] == "Broker (WhatsApp)/55-60 L/South Bopal/Gala Haven/A-101 #1"
 
         new = app.create_flat(app.FlatCreate(name="C-401"))
         assert new["photo_dir"] == "No source/No price/No area/No society/C-401 #2", new["photo_dir"]

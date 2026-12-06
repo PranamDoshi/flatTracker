@@ -18,7 +18,11 @@
   th { background: #fafafa; }
   tr.overdue td { background: #ffe3e3; }
   tr.overdue td:first-child { color: #c92a2a; font-weight: 600; }
-  .badge { color: #fff; padding: 2px 8px; border-radius: 10px; font-size: 12px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12px; font-weight: 500; border: 1px solid transparent; }
+  .badge.status-new { background: #cfe4ff; color: #0a366c; border-color: #5c9eff; }
+  .badge.status-visited { background: #ffdcb8; color: #6b3400; border-color: #e08a1e; }
+  .badge.status-shortlisted { background: #c8f2d4; color: #114b23; border-color: #40ad5f; }
+  .badge.status-rejected { background: #343a40; color: #f8f9fa; border-color: #868e96; }
   /* Hover menu: opens on hover (or keyboard focus), applies on click. Replaces <select>, which browsers only open on click. */
   .menu { position: relative; display: inline-block; }
   .menu-current { min-width: 9em; text-align: left; }
@@ -164,7 +168,8 @@
 
 <script>
 const STATUSES = ['New', 'Visited', 'Shortlisted', 'Rejected'];
-const STATUS_COLORS = {New: '#2b7bd6', Visited: '#e08a1e', Shortlisted: '#2f9e44', Rejected: '#868e96'};
+const STATUS_COLORS = {New: '#2b7bd6', Visited: '#e08a1e', Shortlisted: '#2f9e44', Rejected: '#343a40'};
+const statusBadge = (status) => `<span class="badge status-${esc(status).toLowerCase()}">${esc(status)}</span>`;
 const SOURCES = ['Housing.com', '99acres', 'MagicBricks', 'NoBroker', 'Seller', 'Broker (WhatsApp)'];
 const FILTERS = [['active', 'Active (hide rejected)'], ['Shortlisted', 'Wishlist (shortlisted)'], ['New', 'New'],
   ['Visited', 'Visited'], ['Rejected', 'Rejected'], ['all', 'All']];
@@ -400,7 +405,7 @@ async function renderTable() {
       <td>${esc(f.society)}</td><td>${esc(f.area)}</td>
       <td>${esc(f.bhk)}</td><td>${fmtPrice(f.price_lakh)}</td>
       <td>${esc(f.carpet_sqft)}</td><td>${esc(f.full_build_sqft)}</td><td>${esc(f.floor)}</td>
-      <td><span class="badge" style="background:${STATUS_COLORS[f.status]}">${f.status}</span></td>
+      <td>${statusBadge(f.status)}</td>
       <td>${esc(f.source)}</td><td>${esc(f.contact)}</td><td>${f.last_update.slice(0, 10)}</td>
     </tr>`;
   }).join('');
@@ -437,7 +442,7 @@ function cardHtml(group) {
     const notes = f.notes.length ? `<ol class="timeline">${f.notes.map((n) => noteItem(n)).join('')}</ol>` : '<p class="hint">No notes yet</p>';
     return `<section>
       <p><b><i class="dot" style="background:${flatColor(f)}"></i><a href="#/flat/${f.id}">${esc(f.name)}</a></b>
-      <span class="badge" style="background:${STATUS_COLORS[f.status]}">${f.status}</span></p>
+      ${statusBadge(f.status)}</p>
       <p>${facts}</p>${due}${media}${notes}</section>`;
   });
   const title = [place(group[0]), group.length > 1 && `${group.length} flats`].filter(Boolean).join(' · ');
