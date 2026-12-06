@@ -17,6 +17,7 @@ from datetime import date
 from pathlib import Path
 
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 import app
 
@@ -88,6 +89,71 @@ def stubbed() -> None:
     print("ok, reminders (stubbed)")
 
 
+def reschedule_and_pull() -> None:
+    """A new day moves the reminder; a pull brings back ticks and moved days, leaves deleted ones, and pushes nothing."""
+    calls = []
+    remote = {}  # what Reminders holds, by reminder id; ids missing here read as deleted by hand
+
+    def fake_reminders(action, _list, *rest):
+        """Record the call; pull answers from remote the way REMINDER_JXA's pull prints it."""
+        calls.append((action, *rest))
+        if action == "pull":
+            return json.dumps([{"id": rid, **remote.get(rid, {"exists": False})} for rid in rest])
+        return rest[0] or f"rem-{len(calls)}"
+
+    app.call_reminders = fake_reminders
+    app.REMINDERS_LIST = "Flat Hunt"
+    with tempfile.TemporaryDirectory() as tmp:
+        app.DB_PATH = Path(tmp) / "flats.db"
+        app.PHOTOS_DIR = Path(tmp) / "photos"
+        app.init()
+        app.create_flat(app.FlatCreate(name="B-702"))
+        for body, day in (("Ticked", 5), ("Moved", 6), ("Deleted", 7), ("Same", 8), ("Closed", 9)):
+            app.create_note(1, app.NoteIn(body=body, due=date(2026, 12, day)))
+        app.create_note(1, app.NoteIn(body="Plain note"))
+        app.update_note(follow_up("Closed")["id"], app.NotePatch(state="done"))
+        ids = {n["body"]: n["reminder_id"] for n in app.get_flat(1)["notes"]}
+
+        # Reschedule: the row moves and the same reminder is upserted with the new day.
+        flat = app.update_note(follow_up("Same")["id"], app.NotePatch(due=date(2026, 12, 12)))
+        assert follow_up("Same")["due"] == "2026-12-12" and follow_up("Same")["state"] == "open"
+        assert calls[-1][0] == "upsert" and calls[-1][1] == ids["Same"] and calls[-1][-1] == "2026-12-12", calls[-1]
+        assert flat["last_update"] >= follow_up("Same")["created_at"]
+        try:
+            app.NotePatch()
+            raise AssertionError("an empty patch should not validate")
+        except ValidationError:
+            pass
+        try:
+            app.update_note(follow_up("Plain note")["id"], app.NotePatch(due=date(2026, 12, 1)))
+            raise AssertionError("a plain note has no day to move")
+        except HTTPException as exc:
+            assert exc.status_code == 404
+
+        # Pull: one call with every open follow-up's reminder, nothing sent back.
+        remote.update({
+            ids["Ticked"]: {"exists": True, "completed": True, "due": "2026-12-05"},
+            ids["Moved"]: {"exists": True, "completed": False, "due": "2026-12-10"},
+            ids["Same"]: {"exists": True, "completed": False, "due": "2026-12-12"},
+            ids["Closed"]: {"exists": True, "completed": False, "due": "2026-12-01"},  # closed here: not asked about
+        })
+        before = len(calls)
+        assert app.pull_reminders() == {"done": 1, "moved": 1}
+        assert len(calls) == before + 1 and calls[-1][0] == "pull", calls[before:]
+        assert sorted(calls[-1][1:]) == sorted(ids[b] for b in ("Ticked", "Moved", "Deleted", "Same")), calls[-1]
+        assert follow_up("Ticked")["state"] == "done" and follow_up("Ticked")["closed_at"]
+        assert follow_up("Moved")["due"] == "2026-12-10" and follow_up("Moved")["state"] == "open"
+        deleted = follow_up("Deleted")
+        assert (deleted["state"], deleted["due"], deleted["reminder_id"]) == ("open", "2026-12-07", ids["Deleted"])
+        assert follow_up("Closed")["due"] == "2026-12-09"
+
+        # Syncing off: zeros, and osascript is never reached.
+        app.REMINDERS_LIST = None
+        before = len(calls)
+        assert app.pull_reminders() == {"done": 0, "moved": 0} and len(calls) == before
+    print("ok, reschedule and pull (stubbed)")
+
+
 def jxa(script: str) -> str:
     """Run a JXA snippet against Reminders; the live check uses it to act like a person and to read results back."""
     return subprocess.run(["osascript", "-l", "JavaScript", "-e", script],
@@ -139,6 +205,7 @@ def live() -> None:
 if __name__ == "__main__":
     real_call = app.call_reminders  # stubbed() swaps it out; live() needs the real one
     stubbed()
+    reschedule_and_pull()
     if "--live" in sys.argv:
         app.call_reminders = real_call
         live()
