@@ -141,6 +141,12 @@
   .lead p { margin: 0; }
   .lead .price { font-size: 22px; font-weight: 700; line-height: 1.2; }
   .lead .rate { margin-left: 8px; font-size: 13px; font-weight: 400; color: #555; }
+  /* Loan table: inline in map cards; on Flats cards it pops up under the price on hover or keyboard focus. */
+  .loans { width: auto; font-size: 12px; font-weight: 400; line-height: 1.3; }
+  .loans th, .loans td { padding: 2px 6px; }
+  .lead .price[tabindex] { position: relative; cursor: help; }
+  .lead .price .loans { position: absolute; top: 100%; left: 0; z-index: 10; display: none; background: #fff; box-shadow: 0 4px 16px rgba(0, 0, 0, .3); }
+  .lead .price:hover .loans, .lead .price:focus .loans { display: table; }
   .lead .next.overdue { color: #c92a2a; font-weight: 600; }
   .gallery.strip { grid-template-columns: repeat(3, 1fr); gap: 4px; }
   .gallery.strip a:nth-child(n+4) { display: none; }  /* STRIP_TILES show; the rest stay so the viewer steps through them all */
@@ -237,6 +243,12 @@ const SAME_BUILDING_M = 25;  // pins closer than this share one map marker
 const VIDEO_RE = /\.(mp4|m4v|webm|mov)$/i;  // keep in sync with VIDEO_EXTS in app.py
 const CARD_HIDE_MS = 300;    // time to cross from an icon into its hover card before it closes
 const CARD_FLAT_PX = 480;    // hover card width wanted per flat, capped by the room beside the icon
+// Home loan table under each price. Banks lend 80-90% of the price; the buyer pays the rest as down payment,
+// plus about 5% of the price as registry (stamp duty and registration).
+const LOAN_RATE = 0.076;           // annual interest
+const LOAN_YEARS = [10, 15, 20];
+const LOAN_SHARES = [0.8, 0.9];    // share of the price the bank lends
+const REGISTRY_SHARE = 0.05;
 // One blue, light to dark: 7 steps with even lightness gaps, checked with the dataviz palette validator
 // (one hue, visible step gaps, lightest step still clears 2:1 on white). Metrics with fewer bins take
 // evenly spaced steps so neighbouring bins stay easy to tell apart.
@@ -343,6 +355,27 @@ const fmtPrice = (lakh) => lakh == null ? '' : lakh >= 100 ? `₹${+(lakh / 100)
 /** Rupees per sq ft of full build area, the way the market quotes it; null if either is missing. */
 const ratePerSqft = (f) => f.price_lakh && f.full_build_sqft ? f.price_lakh * 1e5 / f.full_build_sqft : null;
 const fmtRate = (rate) => rate == null ? '' : `₹${Math.round(rate).toLocaleString('en-IN')}/sq ft`;
+
+/** Monthly instalment on a loan of `rupees` over `years` at LOAN_RATE, the standard reducing-balance formula. */
+function emi(rupees, years) {
+  const r = LOAN_RATE / 12;
+  const n = years * 12;
+  return rupees * r * (1 + r) ** n / ((1 + r) ** n - 1);
+}
+
+/** A row per loan share: EMI per term, registry and down payment. EMIs in thousands ("₹37k"), lump sums in lakhs,
+ *  the way people quote them. '' without a price. The Flats page shows it on price hover, the map card inline. */
+function loanTable(f) {
+  if (!f.price_lakh) return '';
+  const lakh = (x) => fmtPrice(+x.toFixed(2));  // 57 * 0.05 is 2.8500000000000005 in floating point
+  const thousands = (rupees) => `₹${Math.round(rupees / 1000)}k`;
+  const head = `<tr><th>${LOAN_RATE * 100}% loan</th>${LOAN_YEARS.map((y, i) => `<th>${i ? '' : 'EMI '}${y}y</th>`).join('')}
+    <th>Registry</th><th>Down</th></tr>`;
+  const rows = LOAN_SHARES.map((share) => `<tr><th>${Math.round(share * 100)}%</th>
+    ${LOAN_YEARS.map((y) => `<td>${thousands(emi(f.price_lakh * 1e5 * share, y))}</td>`).join('')}
+    <td>${lakh(f.price_lakh * REGISTRY_SHARE)}</td><td>${lakh(f.price_lakh * (1 - share))}</td></tr>`);
+  return `<table class="loans">${head}${rows.join('')}</table>`;
+}
 
 /** Carpet as a percentage of full build: how much of what you pay for is usable floor. */
 const carpetPct = (f) => f.carpet_sqft && f.full_build_sqft ? 100 * f.carpet_sqft / f.full_build_sqft : null;
@@ -759,7 +792,7 @@ function leadCard(f) {
   const next = f.next_follow_up ? `<p class="next${overdue ? ' overdue' : ''}">Next ${esc(followUp(f))}${more}</p>` : '<p class="hint">No follow-up planned</p>';
   const tags = missingMarkers(f).map(([label, title]) => `<span class="tag warn" title="${esc(title)}">${esc(label)}</span>`).join('');
   return `<article class="lead">
-    <div class="price">${f.price_lakh != null ? fmtPrice(f.price_lakh) : '<span class="hint">No price</span>'}${rate ? `<span class="rate">${fmtRate(rate)}</span>` : ''}</div>
+    <div class="price"${f.price_lakh ? ' tabindex="0"' : ''}>${f.price_lakh != null ? fmtPrice(f.price_lakh) : '<span class="hint">No price</span>'}${rate ? `<span class="rate">${fmtRate(rate)}</span>` : ''}${loanTable(f)}</div>
     <div>${sizes || '<span class="hint">No sizes yet</span>'}</div>
     ${photoStrip(f.photos)}
     ${nearbyGrid(f)}
@@ -929,7 +962,7 @@ function drawFollowUps() {
     + idleHtml(shown.filter((f) => f.status !== 'Rejected' && !f.open_follow_ups), idleOpen);
 }
 
-/** Asserts on the pure filter predicate and the sort; #/selfcheck runs it. Throws on the first failing case. */
+/** Asserts on the pure filter predicate, the sort and the EMI formula; #/selfcheck runs it. Throws on the first failing case. */
 function filterSelfCheck() {
   const flat = {id: 1, name: 'B-702', society: 'Shivalik Skyz', area: 'Bopal', contact: 'Ramesh', status: 'New', source: 'Seller',
     price_lakh: 57, carpet_sqft: 700, full_build_sqft: 1100, bhk: 2, lat: 23, lng: 72.5, maps_link: '', photos: [], open_follow_ups: 1,
@@ -957,6 +990,8 @@ function filterSelfCheck() {
   for (const desc of [false, true]) {
     if (sortFlats([noPrice, flat], 'price_lakh', desc)[1] !== noPrice) throw new Error('filterSelfCheck failed: missing values must sort last');
   }
+  // 80% of ₹57 L at 7.6% over 20 years, checked against an independent calculation.
+  if (Math.round(emi(45.6e5, 20)) !== 37014) throw new Error('filterSelfCheck failed: EMI on ₹45.6 L over 20 years should be ₹37,014');
 }
 
 /** #/selfcheck: run filterSelfCheck and print "ok", or the failure via render's error line. */
@@ -987,7 +1022,7 @@ function cardHtml(group) {
     return `<section>
       <p><b><i class="dot" style="background:${flatColor(f)}"></i><a href="#/flat/${f.id}">${esc(f.name)}</a></b>
       ${statusBadge(f.status)}</p>
-      <p>${facts}</p>${nearbyGrid(f)}${due}${media}${notes}</section>`;
+      <p>${facts}</p>${loanTable(f)}${nearbyGrid(f)}${due}${media}${notes}</section>`;
   });
   const title = [place(group[0]), group.length > 1 && `${group.length} flats`].filter(Boolean).join(' · ');
   return `${title ? `<h3>${esc(title)}</h3>` : ''}<div class="flats">${sections.join('')}</div>`;

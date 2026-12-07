@@ -31,7 +31,7 @@ A local web app for tracking flat leads while house hunting in Ahmedabad. It's o
 
 The home page (`#/`) is for browsing. Each lead is a card that reads in the order I compare flats:
 
-1. Price, and the rate per sq ft of full build.
+1. Price, and the rate per sq ft of full build. Hover the price for a loan table: EMIs over 10, 15 and 20 years at 7.6% for an 80% and a 90% loan, plus the 5% registry and the down payment each one leaves you.
 2. Carpet, full build, carpet %, BHK and floor.
 3. The first three photos, with a "+N" for the rest. A click opens the viewer on the whole gallery.
 4. Distance to the nearest hospital, main road, park, derasar and mandir. Hover a distance for the place name and drive time.
@@ -60,7 +60,7 @@ Different filters combine with AND. Ticks inside one list combine with OR. So "5
 
 - Flats within 25 m of each other share one pin, a pill with a coloured dot per flat.
 - "Colour by" switches the dots between status, price, carpet area, full build area, BHK, rate per sq ft and carpet as a % of full build. A legend follows the choice.
-- Hovering a pin opens a card for the whole building: each flat's facts, nearby distances, next follow-up, photos, videos and notes. The card stays open while the mouse is on it.
+- Hovering a pin opens a card for the whole building: each flat's facts, the same loan table, nearby distances, next follow-up, photos, videos and notes. The card stays open while the mouse is on it.
 - "N leads have no pin yet" opens a list of them, so a filter never hides a lead silently.
 - "Places found" has a tick box each for hospitals, parks, derasars and mandirs. Ticking one draws every place of that kind the nearby lookups have found as a small dot, with its name on hover. The dots ignore the lead filters, and the browser remembers the ticks.
 
