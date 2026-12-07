@@ -145,6 +145,7 @@
   /* Loan table: inline in map cards; on Flats cards it pops up under the price on hover or keyboard focus. */
   .loans { width: auto; font-size: 12px; font-weight: 400; line-height: 1.3; }
   .loans th, .loans td { padding: 2px 6px; }
+  .loans .total th { font-weight: 400; color: #666; }  /* reads as a sub-row of the loan row above */
   .lead .price[tabindex] { position: relative; cursor: help; }
   .lead .price .loans { position: absolute; top: 100%; left: 0; z-index: 10; display: none; background: #fff; box-shadow: 0 4px 16px rgba(0, 0, 0, .3); }
   .lead .price:hover .loans, .lead .price:focus .loans { display: table; }
@@ -364,7 +365,8 @@ function emi(rupees, years) {
   return rupees * r * (1 + r) ** n / ((1 + r) ** n - 1);
 }
 
-/** A row per loan share: EMI per term, registry and down payment. EMIs in thousands ("₹37k"), lump sums in lakhs,
+/** A row per loan share: EMI per term, registry and down payment, then a Total row: registry + down payment
+ *  + every instalment, per term. EMIs in thousands ("₹37k"), lump sums in lakhs,
  *  the way people quote them. '' without a price. The Flats page shows it on price hover, the map card inline. */
 function loanTable(f) {
   if (!f.price_lakh) return '';
@@ -372,9 +374,15 @@ function loanTable(f) {
   const thousands = (rupees) => `₹${Math.round(rupees / 1000)}k`;
   const head = `<tr><th>${LOAN_RATE * 100}% loan</th>${LOAN_YEARS.map((y, i) => `<th>${i ? '' : 'EMI '}${y}y</th>`).join('')}
     <th>Registry</th><th>Down</th></tr>`;
-  const rows = LOAN_SHARES.map((share) => `<tr><th>${Math.round(share * 100)}%</th>
-    ${LOAN_YEARS.map((y) => `<td>${thousands(emi(f.price_lakh * 1e5 * share, y))}</td>`).join('')}
-    <td>${lakh(f.price_lakh * REGISTRY_SHARE)}</td><td>${lakh(f.price_lakh * (1 - share))}</td></tr>`);
+  const rows = LOAN_SHARES.map((share) => {
+    const emis = LOAN_YEARS.map((y) => emi(f.price_lakh * 1e5 * share, y));
+    const upfront = f.price_lakh * (REGISTRY_SHARE + 1 - share);  // cash before the loan starts, in lakhs
+    // Everything paid over the loan's life: upfront cash plus every monthly instalment. One decimal keeps cells narrow.
+    const totals = emis.map((m, i) => fmtPrice(+(upfront + m * 12 * LOAN_YEARS[i] / 1e5).toFixed(1)));
+    return `<tr><th>${Math.round(share * 100)}%</th>${emis.map((m) => `<td>${thousands(m)}</td>`).join('')}
+      <td>${lakh(f.price_lakh * REGISTRY_SHARE)}</td><td>${lakh(f.price_lakh * (1 - share))}</td></tr>
+      <tr class="total"><th>Total</th>${totals.map((t) => `<td>${t}</td>`).join('')}<td></td><td></td></tr>`;
+  });
   return `<table class="loans">${head}${rows.join('')}</table>`;
 }
 
@@ -1017,6 +1025,8 @@ function filterSelfCheck() {
   }
   // 80% of ₹57 L at 7.6% over 20 years, checked against an independent calculation.
   if (Math.round(emi(45.6e5, 20)) !== 37014) throw new Error('filterSelfCheck failed: EMI on ₹45.6 L over 20 years should be ₹37,014');
+  // Same flat, 10 years: ₹14.25 L upfront (20% down + 5% registry) + 120 × ₹54,366 = ₹79.49 L, also checked independently.
+  if (!loanTable({price_lakh: 57}).includes('<th>Total</th><td>₹79.5 L</td>')) throw new Error('filterSelfCheck failed: 10-year total on ₹57 L at 80% should be ₹79.5 L');
 }
 
 /** #/selfcheck: run filterSelfCheck and print "ok", or the failure via render's error line. */

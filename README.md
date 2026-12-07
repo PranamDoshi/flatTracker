@@ -31,7 +31,7 @@ A local web app for tracking flat leads while house hunting in Ahmedabad. It's o
 
 The home page (`#/`) is for browsing. Each lead is a card that reads in the order I compare flats:
 
-1. Price, and the rate per sq ft of full build. Hover the price for a loan table: EMIs over 10, 15 and 20 years at 7.6% for an 80% and a 90% loan, plus the 5% registry and the down payment each one leaves you.
+1. Price, and the rate per sq ft of full build. Hover the price for a loan table: EMIs over 10, 15 and 20 years at 7.6% for an 80% and a 90% loan, plus the 5% registry and the down payment each one leaves you. A Total row under each loan adds registry, down payment and every instalment, per term.
 2. Carpet, full build, carpet %, BHK and floor.
 3. The first three photos, with a "+N" for the rest. A click opens the viewer on the whole gallery.
 4. Distance to the nearest hospital, main road, park, derasar and mandir. Hover a distance for the place name and drive time.
