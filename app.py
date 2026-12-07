@@ -865,6 +865,30 @@ def update_flat(flat_id: int, patch: FlatPatch):
     return get_flat(flat_id)
 
 
+@app.delete("/api/flats/{flat_id}", status_code=204)
+def delete_flat(flat_id: int):
+    """Delete a lead and everything it owns: its Reminders items, its rows and its photo folder.
+
+    Notes and nearby rows go with the flat row (ON DELETE CASCADE). The places table stays: it has no link to a flat,
+    and a place found from two flats is stored once. Same order as update_flat, Reminders then files, in one
+    transaction, so a refused step keeps the lead. ponytail: deleted reminders and files can't come back on a later
+    failure; the kept notes then hold ids of gone reminders, which the next sync treats as gone and recreates.
+    """
+    with db() as con:
+        flat = fetch_flat(con, flat_id)
+        if REMINDERS_LIST is not None:
+            # Open and done follow-ups both keep their reminder id; cancelled ones already lost theirs.
+            rows = con.execute("SELECT reminder_id FROM notes WHERE flat_id = ? AND reminder_id IS NOT NULL", (flat_id,))
+            for row in rows.fetchall():
+                call_reminders("delete", REMINDERS_LIST, row["reminder_id"])
+        con.execute("DELETE FROM flats WHERE id = ?", (flat_id,))
+        folder = PHOTOS_DIR / (flat["photo_dir"] or str(flat_id))  # flats from before the layout used photos/<id>
+        # The path comes from the DB, so make sure it sits under PHOTOS_DIR before deleting a whole tree.
+        if folder.is_dir() and PHOTOS_DIR.resolve() in folder.resolve().parents:
+            shutil.rmtree(folder)
+            prune_empty_parents(folder.parent)
+
+
 @app.post("/api/flats/{flat_id}/notes")
 def create_note(flat_id: int, note: NoteIn):
     """Add a note, or a follow-up when a due date is given, to a flat's timeline."""
