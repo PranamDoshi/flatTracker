@@ -35,7 +35,7 @@ The home page (`#/`) is for browsing. Each lead is a card that reads in the orde
 2. Carpet, full build, carpet %, BHK and floor.
 3. The first three photos, with a "+N" for the rest. A click opens the viewer on the whole gallery.
 4. Distance to the nearest hospital, main road, park, derasar and mandir. Hover a distance for the place name and drive time.
-5. Name, status, the next follow-up (red when overdue) and tags for a missing contact, Maps link or pin.
+5. Name, status, a Delete button, the next follow-up (red when overdue) and tags for a missing contact, Maps link or pin.
 
 "Sort by" orders the cards by next follow-up, price, rate, carpet area, carpet %, distance to any of the five places, or last update. Leads missing the sorted value always go last.
 
@@ -70,6 +70,7 @@ Different filters combine with AND. Ticks inside one list combine with OR. So "5
 
 - Facts, including two computed ones: carpet as a % of full build, and rate per sq ft of full build.
 - A status menu (New, Visited, Shortlisted, Rejected). Each change is logged on the timeline.
+- Delete, also on the Flats and map cards. After a confirm it removes the lead, its notes and follow-ups, their Apple Reminders items, its nearby data and its photo folder, then prunes the folders that leaves empty. The map's place dots stay, since other leads share them.
 - A mini map. Click it to set the pin, or to move it after a confirm.
 - A Nearby table: the nearest place of each kind with its straight-line distance, road distance and drive time, and a button to look them up again.
 - A gallery of the flat's photos and videos, plus an "Open folder" button that opens the folder in Finder so you can drag files in.

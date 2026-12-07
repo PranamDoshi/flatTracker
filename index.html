@@ -132,6 +132,7 @@
   .chip { font: inherit; font-size: 12px; padding: 1px 8px; border: 1px solid #9ec5fe; border-radius: 12px; background: #eef4ff; color: #0a366c; cursor: pointer; }
   .chip:hover { background: #dbe7fb; }
   .link { font: inherit; padding: 0; border: 0; background: none; color: #1f4e8c; text-decoration: underline; cursor: pointer; }
+  .link.danger { margin-left: 4px; font-size: 12px; color: #c92a2a; }
   .stale { background: #fff4e6; border-left: 3px solid #e08a1e; padding: 6px 10px; margin: 0 0 12px; }
   .place-toggles label { display: inline-flex; align-items: center; gap: 4px; }
   .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 12px; }
@@ -721,6 +722,30 @@ function showNotice(text, isError = false) {
   if (!isError) noticeTimer = setTimeout(() => { box.hidden = true; }, 8000);
 }
 
+/** A lead's Delete button on Flats and map cards; the click listener below finds the lead in allFlats. */
+const deleteButton = (f) => ` <button type="button" class="link danger" data-delete="${f.id}">Delete</button>`;
+
+/** Ask, then delete a lead with its timeline, reminders, nearby data and photo folder. Leaves the lead's page if on it. */
+async function deleteFlat(f) {
+  const n = f.photos.length;
+  const what = `its notes, follow-ups and their reminders, nearby data, and its photo folder (${n} photo${n === 1 ? '' : 's'}/video${n === 1 ? '' : 's'})`;
+  if (!confirm(`Delete ${f.name}? This removes ${what}. It can't be undone.`)) return;
+  try {
+    await api(`/api/flats/${f.id}`, 'DELETE');
+  } catch (err) {
+    showNotice(`Couldn't delete ${f.name}: ${err.message}`, true);
+    return;
+  }
+  showNotice(`Deleted ${f.name}`);
+  if (location.hash.startsWith('#/flat/')) location.hash = '#/'; else render();  // hashchange renders in the first case
+}
+
+/** Delete buttons on Flats and map cards; the flat page wires its own button to the lead it loaded. */
+document.addEventListener('click', (e) => {
+  const button = e.target.closest('[data-delete]');
+  if (button) deleteFlat(allFlats.find((f) => f.id === Number(button.dataset.delete)));
+});
+
 /**
  * Bring back follow-ups ticked off or moved in Apple Reminders, at most once a minute, then redraw if any changed.
  * Catches its own errors: the page-level unhandledrejection handler would alert, and this runs in the background.
@@ -796,7 +821,7 @@ function leadCard(f) {
     <div>${sizes || '<span class="hint">No sizes yet</span>'}</div>
     ${photoStrip(f.photos)}
     ${nearbyGrid(f)}
-    <div><a href="#/flat/${f.id}"><b>${esc(f.name)}</b></a> ${statusBadge(f.status)}<div class="hint">${esc(place(f))}</div></div>
+    <div><a href="#/flat/${f.id}"><b>${esc(f.name)}</b></a> ${statusBadge(f.status)}${deleteButton(f)}<div class="hint">${esc(place(f))}</div></div>
     ${next}${tags ? `<div>${tags}</div>` : ''}
   </article>`;
 }
@@ -1021,7 +1046,7 @@ function cardHtml(group) {
     const notes = f.notes.length ? `<ol class="timeline">${f.notes.map((n) => noteItem(n)).join('')}</ol>` : '<p class="hint">No notes yet</p>';
     return `<section>
       <p><b><i class="dot" style="background:${flatColor(f)}"></i><a href="#/flat/${f.id}">${esc(f.name)}</a></b>
-      ${statusBadge(f.status)}</p>
+      ${statusBadge(f.status)}${deleteButton(f)}</p>
       <p>${facts}</p>${loanTable(f)}${nearbyGrid(f)}${due}${media}${notes}</section>`;
   });
   const title = [place(group[0]), group.length > 1 && `${group.length} flats`].filter(Boolean).join(' · ');
@@ -1146,7 +1171,7 @@ async function renderFlat(id) {
   });
   view.innerHTML = `
     <div class="flat-head">
-      <h1>${esc(f.name)}</h1>${statusMenu}<button id="edit">Edit</button>
+      <h1>${esc(f.name)}</h1>${statusMenu}<button id="edit">Edit</button><button id="delete">Delete</button>
     </div>
     <p class="hint">${esc(place(f))}</p>
     <dl class="facts">
@@ -1180,6 +1205,7 @@ async function renderFlat(id) {
     render();
   });
   document.getElementById('edit').onclick = () => openEditor(f);
+  document.getElementById('delete').onclick = () => deleteFlat(f);
   document.getElementById('open-folder').onclick = () => api(`/api/flats/${id}/open-folder`, 'POST');
   document.getElementById('note-form').onsubmit = async (e) => {
     e.preventDefault();

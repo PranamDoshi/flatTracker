@@ -86,6 +86,38 @@ def stubbed() -> None:
                         "VALUES (1, '2026-11-30T10:00:00', 'Old one', '2026-12-09', 'open')")
         app.init()
         assert calls[-1][:3] == ("upsert", "", "Old one (B-702, Shivalik Skyz)") and follow_up("Old one")["reminder_id"]
+
+        # Deleting the flat deletes its reminders, its rows and its photo folder, and prunes the emptied parents.
+        # A second flat in the same area keeps its folder, and a refused reminder delete keeps everything.
+        other = app.create_flat(app.FlatCreate(name="C-401", society="Gala Haven", area="Bopal"))
+        flat = app.get_flat(1)
+        folder = app.PHOTOS_DIR / flat["photo_dir"]
+        (folder / "a.jpg").write_bytes(b"x")
+        reminder_ids = {n["reminder_id"] for n in flat["notes"] if n["reminder_id"]}
+        assert len(reminder_ids) == 2, reminder_ids  # "Call broker" and "Old one"
+        def refuse(*_):
+            """Play Reminders refusing every call."""
+            raise HTTPException(502, "denied")
+
+        app.call_reminders = refuse
+        try:
+            app.delete_flat(1)
+            raise AssertionError("a refused reminder delete should raise")
+        except HTTPException:
+            assert app.get_flat(1) and (folder / "a.jpg").exists()
+        app.call_reminders = fake_reminders
+        app.delete_flat(1)
+        assert {c[1] for c in calls[-2:]} == reminder_ids and all(c[0] == "delete" for c in calls[-2:]), calls[-2:]
+        with sqlite3.connect(app.DB_PATH) as con:
+            for table in ("flats", "notes", "nearby"):
+                assert not con.execute(f"SELECT 1 FROM {table} WHERE {'id' if table == 'flats' else 'flat_id'} = 1").fetchone(), table
+        assert not folder.parent.exists(), "the emptied society folder should be pruned"
+        assert (app.PHOTOS_DIR / other["photo_dir"]).is_dir()
+        try:
+            app.delete_flat(1)
+            raise AssertionError("deleting a gone flat should 404")
+        except HTTPException as exc:
+            assert exc.status_code == 404
     print("ok, reminders (stubbed)")
 
 
