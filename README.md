@@ -1,29 +1,39 @@
 # Flat tracker
 
-A local web app for tracking flat leads while house hunting in Ahmedabad. It's one FastAPI file, one HTML page and a SQLite database, with photos kept in plain folders on disk. I built it with Claude Code in about 80 minutes on 30 Nov 2026.
+A local web app for tracking flat leads while house hunting in Ahmedabad. It's one FastAPI file, one HTML page and a SQLite database, with photos kept in plain folders on disk. I built it with Claude Code. The first version took about 80 minutes on 30 Nov 2026, and six more sessions up to 8 Dec added the rest.
 
 ## How it was built
 
 | What | Count |
 |---|---|
-| Claude Code sessions | 2, partly in parallel |
-| Cost | $15.75 |
-| Tokens | 27.25M |
-| Turns, prompts I typed | 13 |
-| Model calls | 149 |
-| Tool calls | 210 |
-| Subagents | 0 |
-| Context compactions | 1 |
-| Wall-clock time | 82 min |
-| Time waiting on the model | 46 min |
-| Lines added / removed | 1,640 / 231 |
-| Model | Claude Opus 5.5 |
+| Claude Code sessions | 7, from 30 Nov to 8 Dec 2026 |
+| Cost | about $73 |
+| Tokens | 130.8M |
+| Turns, prompts I typed | 63 |
+| Model calls | 816 |
+| Tool calls | 1,094 |
+| Subagents | 5 |
+| Context compactions | 7 |
+| Time in sessions | about 6 h 20 min |
+| Lines added / removed | 4,217 / 286 |
+| Models | Claude Opus 5.5, plus Fable 5.2 for two subagents |
 
-- Tokens split into 26.34M cache reads, 0.56M cache writes, 42K fresh input and 310K output, 164K of which was thinking. Every model call re-sends the conversation so far, and that's why cache reads swamp everything else.
-- Cost is Claude Code's own per-session counter at API list prices. A subscription plan bills differently.
-- 63 of the tool calls went to Chrome DevTools. Claude opened the running app, took screenshots and hovered over map pins to check its own UI changes.
-- The main session ran 82 minutes. The second one, which added the Apple Reminders sync, ran for 21 minutes inside that window.
-- Not counted: a one-off $0.07 SDK call that reformatted a prompt, and the session that wrote this README.
+| Date (IST) | What the session did | Cost |
+|---|---|---|
+| 30 Nov | First build: the FastAPI app, map, flat pages, photo folders and follow-up timeline | $12.96 |
+| 30 Nov | Apple Reminders sync, run alongside the first build | $2.79 |
+| 30 Nov | The first version of this README | $1.47 |
+| 1 Dec | Full-window photo viewer and the housing.com import. A map layer of landmarks was tried and dropped | $15.41 |
+| 6 to 7 Dec | Nearby places from Google, Reminders pull-back, Flats cards, the Follow-ups page, shared filters and place dots on the map | $25.12 |
+| 7 Dec | Loan EMIs and totals, and deleting a flat | $5.64 |
+| 8 Dec | Profiles with rename and delete, the Bopal loader and this README update | about $10 |
+
+- Tokens split into 126.7M cache reads, 2.79M cache writes, 250K fresh input and 1.07M output, 523K of which was thinking. Every model call re-sends the conversation so far, and that's why cache reads swamp everything else.
+- Cost is Claude Code's own per-session counter at API list prices. A subscription plan bills differently. The 8 Dec session had no saved counter yet, since Claude Code writes it when a session ends. Its cost comes from its per-call token counts at the rates the other six sessions imply, and it runs a little low because compaction calls aren't in those counts.
+- All five subagents ran on 6 to 7 Dec. Two built the backend and the frontend in parallel on Fable 5.2 and cost $18.63 between them, three quarters of that session. The other three fetched map API pricing pages.
+- 320 of the tool calls went to Chrome DevTools. Claude opened the running app, took screenshots and hovered over map pins to check its own UI changes.
+- Time in sessions runs from each session's first prompt to its last reply. The Reminders session ran inside the first build's window, so that stretch counts once. Lines come from git across every commit.
+- Not counted: a one-off $0.07 SDK call that reformatted a prompt. Two commits, the missing details column on 3 Dec and a photo folder fix on 6 Dec, have no Claude Code session on record.
 
 ## Features
 
@@ -41,7 +51,7 @@ The home page (`#/`) is for browsing. Each lead is a card that reads in the orde
 
 ### Filters
 
-Flats, Follow-ups and Map share one filter bar, and the browser remembers it across pages and reloads.
+Flats, Follow-ups and Map share one filter bar, and the browser remembers it across pages, reloads and profiles.
 
 - Search matches flat name, society, area and contact.
 - Status, price, carpet area, full build, BHK, rate per sq ft, carpet %, area and source are tick lists.
@@ -115,9 +125,9 @@ Each flat has a timeline. A note with a date becomes a follow-up. A flat can hav
 
 ### Apple Reminders sync (macOS)
 
-Follow-ups mirror into a "Flat Hunt" list in Reminders, and two kinds of change come back.
+Follow-ups mirror into the active profile's list in Reminders, and two kinds of change come back. Default uses "Flat Hunt" and every other profile gets "Flat Hunt (<name>)".
 
-- The reminder title carries the follow-up text and the flat's name. Its notes hold the contact, the area and a link back to the flat page.
+- The reminder title carries the follow-up text and the flat's name. Its notes hold the contact, the area and a link back to the flat page. The link names the profile, so clicking it switches to that profile first.
 - Done ticks the reminder off. Cancelled deletes it. Reopening makes a fresh one.
 - Editing a flat's name, society, area or contact updates its open reminders.
 - A time you add by hand in Reminders survives later syncs. Only the day moves.
@@ -129,13 +139,33 @@ On Linux the sync is off and everything else works. `FLATHUNT_REMINDERS=off` tur
 
 ### Photo and video folders
 
-Each flat gets a folder at `~/FlatHunt/photos/<source>/<price band>/<area>/<society>/<flat> #<id>/`, so Finder alone can browse leads by price band. Edit any of those fields and the app moves the folder and prunes the empty ones left behind. Price bands match the map colours.
+Each flat gets a folder at `~/FlatHunt/profiles/<profile>/photos/<source>/<price band>/<area>/<society>/<flat> #<id>/`, so Finder alone can browse leads by price band. Edit any of those fields and the app moves the folder and prunes the empty ones left behind. Price bands match the map colours.
 
 JPG, PNG, WebP and GIF show as photos. MP4, MOV, M4V and WebM play in the viewer. HEIC doesn't show, because Firefox can't render it.
 
+### Profiles
+
+A profile is a separate set of leads with its own database, photo folders and Reminders list. The menu at the top right shows the active one. Pick another profile to switch, or "New profile…" to make one and switch to it. The page reloads on the new profile while the server keeps running, and the next start opens whichever profile was active last.
+
+- Every profile shares the Google key, `highways.json` and the filters the browser remembers.
+- Names take letters, digits, spaces, "-" and "_". Typing "rental" opens Rental instead of making a second one, since macOS folder names ignore case.
+- A tab left open on the old profile refuses to load or save and asks for a reload, so it can't edit the lead with the same number in the new profile.
+- "Rename profile…" renames the active profile's folder and its Reminders list, and rewrites the links in its open reminders. Done reminders keep the old link, which then says the profile no longer exists.
+- "Delete profile…" asks you to type the profile's name, then deletes its leads, photos and its whole Reminders list, done items included, and switches to Default.
+- Default can't be renamed or deleted, so there is always a profile to fall back to.
+
 ### Data
 
-The database and photos live in `~/FlatHunt`, outside the code folder, so deleting or resetting the code never touches your leads. Set `FLATHUNT_DIR` to put them elsewhere. The schema upgrades itself on start, and older databases migrate in place. The server listens on `127.0.0.1:8765` only, never the LAN.
+Everything lives in `~/FlatHunt`, outside the code folder, so deleting or resetting the code never touches your leads. Set `FLATHUNT_DIR` to put it elsewhere.
+
+```
+~/FlatHunt/
+  google-maps-key.txt, highways.json   shared by every profile
+  active-profile.txt                   the profile the next start opens
+  profiles/<name>/flats.db, photos/    one folder per profile
+```
+
+The schema upgrades itself on start, and older databases migrate in place. Installs from before profiles kept `flats.db` and `photos/` straight in `~/FlatHunt`. The first start moves both into `profiles/Default/`, keeps the "Flat Hunt" Reminders list for Default and rewrites the links in its open reminders to name the profile. There's nothing to do by hand. The server listens on `127.0.0.1:8765` only, never the LAN.
 
 ## Run it
 
@@ -160,6 +190,7 @@ uv run test_reminders.py     # Reminders sync with osascript faked
 uv run test_reminders.py --live   # drives the real Reminders app in a throwaway list, then deletes it
 uv run test_import.py        # listing photo import with the network faked
 uv run test_nearby.py        # nearby places with Google and OpenStreetMap faked
+uv run test_profiles.py      # moving into Default, switching, rename, delete, the stale-tab guard
 ```
 
 The page has its own check for the filter and sort logic. Open `http://127.0.0.1:8765/#/selfcheck` and it prints "ok".
@@ -172,7 +203,8 @@ FLATHUNT_DIR=/tmp/flathunt-test FLATHUNT_REMINDERS=off uv run app.py
 
 ## Files
 
-- `app.py`: the backend. API, SQLite schema and migrations, photo filing, Reminders sync, nearby places.
+- `app.py`: the backend. API, SQLite schema and migrations, profiles, photo filing, Reminders sync, nearby places.
 - `index.html`: the whole UI, hash-routed, no build step.
 - `start.sh`: launcher.
 - `test_*.py`: the self-checks above.
+- `misc/add_bopal_flats.py`: one-off loader. Through the running app's API, it makes a Bopal profile holding 23 leads copied from a broker's sheet, each pinned from Google Maps.
