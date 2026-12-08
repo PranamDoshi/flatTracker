@@ -197,3 +197,4 @@ FLATHUNT_DIR=/tmp/flathunt-test FLATHUNT_REMINDERS=off uv run app.py
 - `index.html`: the whole UI, hash-routed, no build step.
 - `start.sh`: launcher.
 - `test_*.py`: the self-checks above.
+- `misc/add_bopal_flats.py`: one-off loader. Through the running app's API, it makes a Bopal profile holding 23 leads copied from a broker's sheet, each pinned from Google Maps.
