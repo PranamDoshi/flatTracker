@@ -1,29 +1,39 @@
 # Flat tracker
 
-A local web app for tracking flat leads while house hunting in Ahmedabad. It's one FastAPI file, one HTML page and a SQLite database, with photos kept in plain folders on disk. I built it with Claude Code in about 80 minutes on 30 Nov 2026.
+A local web app for tracking flat leads while house hunting in Ahmedabad. It's one FastAPI file, one HTML page and a SQLite database, with photos kept in plain folders on disk. I built it with Claude Code. The first version took about 80 minutes on 30 Nov 2026, and six more sessions up to 8 Dec added the rest.
 
 ## How it was built
 
 | What | Count |
 |---|---|
-| Claude Code sessions | 2, partly in parallel |
-| Cost | $15.75 |
-| Tokens | 27.25M |
-| Turns, prompts I typed | 13 |
-| Model calls | 149 |
-| Tool calls | 210 |
-| Subagents | 0 |
-| Context compactions | 1 |
-| Wall-clock time | 82 min |
-| Time waiting on the model | 46 min |
-| Lines added / removed | 1,640 / 231 |
-| Model | Claude Opus 5.5 |
+| Claude Code sessions | 7, from 30 Nov to 8 Dec 2026 |
+| Cost | about $73 |
+| Tokens | 130.8M |
+| Turns, prompts I typed | 63 |
+| Model calls | 816 |
+| Tool calls | 1,094 |
+| Subagents | 5 |
+| Context compactions | 7 |
+| Time in sessions | about 6 h 20 min |
+| Lines added / removed | 4,217 / 286 |
+| Models | Claude Opus 5.5, plus Fable 5.2 for two subagents |
 
-- Tokens split into 26.34M cache reads, 0.56M cache writes, 42K fresh input and 310K output, 164K of which was thinking. Every model call re-sends the conversation so far, and that's why cache reads swamp everything else.
-- Cost is Claude Code's own per-session counter at API list prices. A subscription plan bills differently.
-- 63 of the tool calls went to Chrome DevTools. Claude opened the running app, took screenshots and hovered over map pins to check its own UI changes.
-- The main session ran 82 minutes. The second one, which added the Apple Reminders sync, ran for 21 minutes inside that window.
-- Not counted: a one-off $0.07 SDK call that reformatted a prompt, and the session that wrote this README.
+| Date (IST) | What the session did | Cost |
+|---|---|---|
+| 30 Nov | First build: the FastAPI app, map, flat pages, photo folders and follow-up timeline | $12.96 |
+| 30 Nov | Apple Reminders sync, run alongside the first build | $2.79 |
+| 30 Nov | The first version of this README | $1.47 |
+| 1 Dec | Full-window photo viewer and the housing.com import. A map layer of landmarks was tried and dropped | $15.41 |
+| 6 to 7 Dec | Nearby places from Google, Reminders pull-back, Flats cards, the Follow-ups page, shared filters and place dots on the map | $25.12 |
+| 7 Dec | Loan EMIs and totals, and deleting a flat | $5.64 |
+| 8 Dec | Profiles with rename and delete, the Bopal loader and this README update | about $10 |
+
+- Tokens split into 126.7M cache reads, 2.79M cache writes, 250K fresh input and 1.07M output, 523K of which was thinking. Every model call re-sends the conversation so far, and that's why cache reads swamp everything else.
+- Cost is Claude Code's own per-session counter at API list prices. A subscription plan bills differently. The 8 Dec session had no saved counter yet, since Claude Code writes it when a session ends. Its cost comes from its per-call token counts at the rates the other six sessions imply, and it runs a little low because compaction calls aren't in those counts.
+- All five subagents ran on 6 to 7 Dec. Two built the backend and the frontend in parallel on Fable 5.2 and cost $18.63 between them, three quarters of that session. The other three fetched map API pricing pages.
+- 320 of the tool calls went to Chrome DevTools. Claude opened the running app, took screenshots and hovered over map pins to check its own UI changes.
+- Time in sessions runs from each session's first prompt to its last reply. The Reminders session ran inside the first build's window, so that stretch counts once. Lines come from git across every commit.
+- Not counted: a one-off $0.07 SDK call that reformatted a prompt. Two commits, the missing details column on 3 Dec and a photo folder fix on 6 Dec, have no Claude Code session on record.
 
 ## Features
 
