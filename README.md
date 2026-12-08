@@ -41,7 +41,7 @@ The home page (`#/`) is for browsing. Each lead is a card that reads in the orde
 
 ### Filters
 
-Flats, Follow-ups and Map share one filter bar, and the browser remembers it across pages and reloads.
+Flats, Follow-ups and Map share one filter bar, and the browser remembers it across pages, reloads and profiles.
 
 - Search matches flat name, society, area and contact.
 - Status, price, carpet area, full build, BHK, rate per sq ft, carpet %, area and source are tick lists.
@@ -115,9 +115,9 @@ Each flat has a timeline. A note with a date becomes a follow-up. A flat can hav
 
 ### Apple Reminders sync (macOS)
 
-Follow-ups mirror into a "Flat Hunt" list in Reminders, and two kinds of change come back.
+Follow-ups mirror into the active profile's list in Reminders, and two kinds of change come back. Default uses "Flat Hunt" and every other profile gets "Flat Hunt (<name>)".
 
-- The reminder title carries the follow-up text and the flat's name. Its notes hold the contact, the area and a link back to the flat page.
+- The reminder title carries the follow-up text and the flat's name. Its notes hold the contact, the area and a link back to the flat page. The link names the profile, so clicking it switches to that profile first.
 - Done ticks the reminder off. Cancelled deletes it. Reopening makes a fresh one.
 - Editing a flat's name, society, area or contact updates its open reminders.
 - A time you add by hand in Reminders survives later syncs. Only the day moves.
@@ -129,13 +129,33 @@ On Linux the sync is off and everything else works. `FLATHUNT_REMINDERS=off` tur
 
 ### Photo and video folders
 
-Each flat gets a folder at `~/FlatHunt/photos/<source>/<price band>/<area>/<society>/<flat> #<id>/`, so Finder alone can browse leads by price band. Edit any of those fields and the app moves the folder and prunes the empty ones left behind. Price bands match the map colours.
+Each flat gets a folder at `~/FlatHunt/profiles/<profile>/photos/<source>/<price band>/<area>/<society>/<flat> #<id>/`, so Finder alone can browse leads by price band. Edit any of those fields and the app moves the folder and prunes the empty ones left behind. Price bands match the map colours.
 
 JPG, PNG, WebP and GIF show as photos. MP4, MOV, M4V and WebM play in the viewer. HEIC doesn't show, because Firefox can't render it.
 
+### Profiles
+
+A profile is a separate set of leads with its own database, photo folders and Reminders list. The menu at the top right shows the active one. Pick another profile to switch, or "New profile…" to make one and switch to it. The page reloads on the new profile while the server keeps running, and the next start opens whichever profile was active last.
+
+- Every profile shares the Google key, `highways.json` and the filters the browser remembers.
+- Names take letters, digits, spaces, "-" and "_". Typing "rental" opens Rental instead of making a second one, since macOS folder names ignore case.
+- A tab left open on the old profile refuses to load or save and asks for a reload, so it can't edit the lead with the same number in the new profile.
+- "Rename profile…" renames the active profile's folder and its Reminders list, and rewrites the links in its open reminders. Done reminders keep the old link, which then says the profile no longer exists.
+- "Delete profile…" asks you to type the profile's name, then deletes its leads, photos and its whole Reminders list, done items included, and switches to Default.
+- Default can't be renamed or deleted, so there is always a profile to fall back to.
+
 ### Data
 
-The database and photos live in `~/FlatHunt`, outside the code folder, so deleting or resetting the code never touches your leads. Set `FLATHUNT_DIR` to put them elsewhere. The schema upgrades itself on start, and older databases migrate in place. The server listens on `127.0.0.1:8765` only, never the LAN.
+Everything lives in `~/FlatHunt`, outside the code folder, so deleting or resetting the code never touches your leads. Set `FLATHUNT_DIR` to put it elsewhere.
+
+```
+~/FlatHunt/
+  google-maps-key.txt, highways.json   shared by every profile
+  active-profile.txt                   the profile the next start opens
+  profiles/<name>/flats.db, photos/    one folder per profile
+```
+
+The schema upgrades itself on start, and older databases migrate in place. Installs from before profiles kept `flats.db` and `photos/` straight in `~/FlatHunt`. The first start moves both into `profiles/Default/`, keeps the "Flat Hunt" Reminders list for Default and rewrites the links in its open reminders to name the profile. There's nothing to do by hand. The server listens on `127.0.0.1:8765` only, never the LAN.
 
 ## Run it
 
@@ -160,6 +180,7 @@ uv run test_reminders.py     # Reminders sync with osascript faked
 uv run test_reminders.py --live   # drives the real Reminders app in a throwaway list, then deletes it
 uv run test_import.py        # listing photo import with the network faked
 uv run test_nearby.py        # nearby places with Google and OpenStreetMap faked
+uv run test_profiles.py      # moving into Default, switching, rename, delete, the stale-tab guard
 ```
 
 The page has its own check for the filter and sort logic. Open `http://127.0.0.1:8765/#/selfcheck` and it prints "ok".
@@ -172,7 +193,7 @@ FLATHUNT_DIR=/tmp/flathunt-test FLATHUNT_REMINDERS=off uv run app.py
 
 ## Files
 
-- `app.py`: the backend. API, SQLite schema and migrations, photo filing, Reminders sync, nearby places.
+- `app.py`: the backend. API, SQLite schema and migrations, profiles, photo filing, Reminders sync, nearby places.
 - `index.html`: the whole UI, hash-routed, no build step.
 - `start.sh`: launcher.
 - `test_*.py`: the self-checks above.

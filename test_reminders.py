@@ -51,7 +51,7 @@ def stubbed() -> None:
         app.create_note(1, app.NoteIn(body="Call broker", due=date(2026, 12, 5)))
         app.create_note(1, app.NoteIn(body="Seller wants 55 L"))  # a plain note never reaches Reminders
         assert calls == [("upsert", "", "Call broker (B-702, Shivalik Skyz)",
-                          "Contact: 98250 12345\nBopal\nhttp://127.0.0.1:8765/#/flat/1", "2026-12-05")], calls
+                          "Contact: 98250 12345\nBopal\nhttp://127.0.0.1:8765/?profile=Default#/flat/1", "2026-12-05")], calls
         assert follow_up("Call broker")["reminder_id"] == "rem-1"
 
         app.update_flat(1, app.FlatPatch(contact="98250 99999", price_lakh=58))
@@ -192,6 +192,11 @@ def jxa(script: str) -> str:
                           capture_output=True, text=True, check=True).stdout.strip()
 
 
+def list_names() -> list[str]:
+    """Every list in Reminders, by name."""
+    return json.loads(jxa("JSON.stringify(Application('Reminders').lists.name())"))
+
+
 def read_back(rid: str) -> dict:
     """The reminder's title, notes, completion, and due/alert as [y, m, d, h, min] in local time.
 
@@ -205,7 +210,11 @@ def read_back(rid: str) -> dict:
 
 
 def live() -> None:
-    """Real Reminders: create all-day, move it, add a time by hand, move again (time must survive), tick off, delete."""
+    """Real Reminders: create all-day, move it, add a time by hand, move again (time must survive), tick off, delete.
+
+    Then the whole-list actions a profile rename and delete use: rename the list, delete it, and no-op once it's gone.
+    """
+    renamed = f"{LIVE_LIST} renamed"
     try:
         rid = app.call_reminders("upsert", LIVE_LIST, "", "Call broker (B-702)", "Contact: 1", "2026-12-05")
         got = read_back(rid)
@@ -226,11 +235,18 @@ def live() -> None:
         assert app.call_reminders("complete", LIVE_LIST, rid) == rid and read_back(rid)["done"] is True
         assert app.call_reminders("delete", LIVE_LIST, rid) == ""
         assert app.call_reminders("complete", LIVE_LIST, rid) == "", "a deleted reminder reads as gone"
+
+        app.call_reminders("rename-list", LIVE_LIST, renamed)
+        assert renamed in list_names() and LIVE_LIST not in list_names()
+        app.call_reminders("delete-list", renamed)
+        assert renamed not in list_names()
+        assert app.call_reminders("delete-list", renamed) == "", "a missing list is a no-op"
     finally:
-        try:
-            jxa(f"const a = Application('Reminders'); a.delete(a.lists.byName({json.dumps(LIVE_LIST)}));")
-        except subprocess.CalledProcessError as exc:
-            print(f"Delete the '{LIVE_LIST}' list in Reminders by hand: {exc.stderr.strip()}")
+        for name in (LIVE_LIST, renamed):  # whichever the run left behind; delete-list skips a missing one
+            try:
+                app.call_reminders("delete-list", name)
+            except HTTPException as exc:
+                print(f"Delete the '{name}' list in Reminders by hand: {exc.detail}")
     print("ok, reminders (live)")
 
 

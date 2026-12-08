@@ -6,10 +6,12 @@
 
 Serves the single-page UI, a small JSON API, and photos and videos straight from disk,
 filed as photos/<source>/<price band>/<area>/<society>/<flat name> #<id>/.
-On macOS, follow-ups are mirrored into the "Flat Hunt" list in Apple Reminders, and ticks or moved days
+On macOS, follow-ups are mirrored into the active profile's list in Apple Reminders, and ticks or moved days
 can be pulled back. Pinned flats get their nearest hospital, park, derasar and mandir via Google,
 and their nearest main road via OpenStreetMap. Every place a lookup finds is kept for the map's place dots.
 Google data is cleared GOOGLE_KEEP_DAYS after it was fetched.
+Profiles keep separate sets of leads: each has its own database, photo tree and Reminders list under
+DATA_DIR/profiles/<name>/, one is active at a time, and the UI switches between them without a restart.
 Run with `uv run app.py`, or `./start.sh` to also open Firefox.
 """
 
@@ -35,19 +37,27 @@ from urllib.parse import quote, unquote, urlencode, urlparse
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 HERE = Path(__file__).parent
 # Data lives outside the code folder so a code reset never touches leads or photos.
 DATA_DIR = Path(os.environ.get("FLATHUNT_DIR", Path.home() / "FlatHunt")).expanduser()
-DB_PATH = DATA_DIR / "flats.db"
-PHOTOS_DIR = DATA_DIR / "photos"
+PROFILES_DIR = DATA_DIR / "profiles"
+DEFAULT_PROFILE = "Default"
+ACTIVE_PROFILE_FILE = DATA_DIR / "active-profile.txt"  # the profile to open at the next start
+# Profile names double as folder names, so letters, digits, spaces, "-" and "_" only, and no leading dot.
+PROFILE_NAME = r"^\w[\w -]{0,39}$"
+# The active profile's files; use_profile() repoints them. Everything else in DATA_DIR (the Google key,
+# highways.json) is shared by every profile.
+PROFILE = DEFAULT_PROFILE
+DB_PATH = PROFILES_DIR / PROFILE / "flats.db"
+PHOTOS_DIR = PROFILES_DIR / PROFILE / "photos"
 PORT = 8765  # off 8000/8080 so it doesn't fight other dev servers
 APP_URL = f"http://127.0.0.1:{PORT}"
-# Apple Reminders list that follow-ups are mirrored into. None turns syncing off (Linux, the tests, and
-# FLATHUNT_REMINDERS=off for running on a Mac without touching Reminders).
-REMINDERS_LIST = "Flat Hunt" if sys.platform == "darwin" and os.environ.get("FLATHUNT_REMINDERS") != "off" else None
+# Off on Linux, and with FLATHUNT_REMINDERS=off for running on a Mac without touching Reminders.
+REMINDERS_ON = sys.platform == "darwin" and os.environ.get("FLATHUNT_REMINDERS") != "off"
+# The active profile's Apple Reminders list that follow-ups are mirrored into; None turns syncing off.
+REMINDERS_LIST = "Flat Hunt" if REMINDERS_ON else None
 # Flat fields a reminder shows; editing any of them refreshes the flat's open reminders.
 REMINDER_FIELDS = ("name", "society", "area", "contact")
 
@@ -228,15 +238,27 @@ class NotePatch(BaseModel):
         return self
 
 
+class ProfileIn(BaseModel):
+    """The profile to switch to; a name that doesn't exist yet creates it."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    name: str = Field(pattern=PROFILE_NAME)
+
+
 def now() -> str:
     """Local wall-clock time, ISO to the second. Single user, single machine, so no UTC."""
     return datetime.now().isoformat(timespec="seconds")
 
 
 @contextmanager
-def db():
-    """Yield a connection that commits on success, rolls back on error, and always closes."""
-    con = sqlite3.connect(DB_PATH)
+def db(path: Path | None = None):
+    """Yield a connection that commits on success, rolls back on error, and always closes.
+
+    Opens the active profile's database unless given a path. Work that waits on the network between two db()
+    calls passes the path it started with, so a profile switch meanwhile can't send its writes to the other profile.
+    """
+    con = sqlite3.connect(path or DB_PATH)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
     try:
@@ -291,6 +313,76 @@ def migrate_follow_ups(con: sqlite3.Connection) -> None:
     for col in ("next_follow_up", "follow_up_label"):
         if col in have:
             con.execute(f"ALTER TABLE flats DROP COLUMN {col}")
+
+
+def move_into_profiles() -> bool:
+    """One-time move from the single-profile layout: DATA_DIR/flats.db and photos/ become the Default profile.
+
+    Item by item and never over something already there, so a move cut short finishes at the next start.
+    Photo paths in the database are relative to the photos folder, so they stay valid. The rollback journal
+    goes along in case a crash left one: SQLite needs it next to the database to undo a half-written edit.
+    Returns whether the database moved, i.e. this start is the first one with profiles.
+    """
+    target = PROFILES_DIR / DEFAULT_PROFILE
+    moved = False
+    for item in ("flats.db", "flats.db-journal", "photos"):
+        src, dst = DATA_DIR / item, target / item
+        if src.exists() and not dst.exists():
+            target.mkdir(parents=True, exist_ok=True)
+            shutil.move(src, dst)  # a rename, since both sit under DATA_DIR
+            moved = moved or item == "flats.db"
+        elif src.exists():
+            print(f"Left {src} alone: {dst} already exists")
+    return moved
+
+
+def open_at_start() -> None:
+    """Move an old single-profile install into Default, then open the profile that was active last.
+
+    Reminders made before profiles link to the flat without naming a profile, so the first start rewrites
+    the open ones. ponytail: once only; if Reminders refuses then, those links keep opening the active profile.
+    """
+    moved = move_into_profiles()
+    use_profile(DEFAULT_PROFILE if moved else saved_profile())
+    if moved:
+        try:
+            with db() as con:
+                sync_open_reminders(con)
+        except HTTPException as exc:
+            print(f"Couldn't update the links in Reminders: {exc.detail}")
+
+
+def profile_names() -> list[str]:
+    """Every profile folder under PROFILES_DIR, sorted."""
+    if not PROFILES_DIR.is_dir():
+        return []
+    return sorted(p.name for p in PROFILES_DIR.iterdir() if p.is_dir() and not p.name.startswith("."))
+
+
+def saved_profile() -> str:
+    """The profile that was active when the app last switched, or Default if that one is gone."""
+    name = ACTIVE_PROFILE_FILE.read_text().strip() if ACTIVE_PROFILE_FILE.exists() else ""
+    return name if name in profile_names() else DEFAULT_PROFILE
+
+
+def reminders_list(profile: str) -> str:
+    """The Reminders list a profile's follow-ups go to. Default keeps the list it had before profiles existed."""
+    return "Flat Hunt" if profile == DEFAULT_PROFILE else f"Flat Hunt ({profile})"
+
+
+def use_profile(name: str) -> None:
+    """Point the app at a profile's database, photos and Reminders list, creating the profile if new, and remember it.
+
+    ponytail: module globals, fine for one user in one process. A request that is mid-way through when the
+    switch lands may finish against the other profile; the slow, network-bound ones pin their database (see db()).
+    """
+    global PROFILE, DB_PATH, PHOTOS_DIR, REMINDERS_LIST
+    folder = PROFILES_DIR / name
+    PROFILE, DB_PATH, PHOTOS_DIR = name, folder / "flats.db", folder / "photos"
+    REMINDERS_LIST = reminders_list(name) if REMINDERS_ON else None
+    init()  # creates a new profile's folders and schema; for an existing one, the same upkeep as at start
+    # Written after init(), so a profile that fails to open doesn't become the one the next start opens.
+    ACTIVE_PROFILE_FILE.write_text(name)
 
 
 def fetch_flat(con: sqlite3.Connection, flat_id: int) -> dict:
@@ -410,6 +502,7 @@ def sync_photo_dir(con: sqlite3.Connection, flat: dict) -> None:
 # argv: action (upsert | complete | delete), list name, reminder id ('' for none), title, notes, due (YYYY-MM-DD).
 # Prints the reminder's id, or nothing once it's gone.
 # argv for pull: 'pull', list name, then one reminder id per arg. Prints a JSON list, one entry per id.
+# argv for whole lists: 'rename-list', list name, new name; or 'delete-list', list name. A missing list is a no-op.
 REMINDER_JXA = """
 function addDays(t, n) { const x = new Date(t); x.setDate(x.getDate() + n); return x; }
 
@@ -429,6 +522,12 @@ function run(argv) {
   const [action, listName, id, title, notes, due] = argv;
   const app = Application('Reminders');
   if (action === 'pull') return pull(app, argv.slice(2));
+  if (action === 'rename-list' || action === 'delete-list') {
+    const list = app.lists.byName(listName);
+    try { list.id(); } catch (e) { return ''; }  // the profile never had a follow-up, so it never got a list
+    if (action === 'delete-list') app.delete(list); else list.name = argv[2];
+    return '';
+  }
   let r = null;
   if (id) {
     r = app.reminders.byId(id);
@@ -495,7 +594,9 @@ def sync_reminder(con: sqlite3.Connection, note_id: int) -> None:
     if note["state"] == "open":
         flat = fetch_flat(con, note["flat_id"])
         title = f"{' '.join(note['body'].split())} ({', '.join(filter(None, (flat['name'], flat['society'])))})"
-        details = (flat["contact"] and f"Contact: {flat['contact']}", flat["area"], f"{APP_URL}/#/flat/{flat['id']}")
+        # The link names the profile, so a click switches to it before opening the flat (index.html's start()).
+        link = f"{APP_URL}/?profile={quote(PROFILE, safe='')}#/flat/{flat['id']}"
+        details = (flat["contact"] and f"Contact: {flat['contact']}", flat["area"], link)
         reminder_id = call_reminders(
             "upsert", REMINDERS_LIST, note["reminder_id"] or "", title, "\n".join(filter(None, details)), note["due"]
         )
@@ -505,6 +606,15 @@ def sync_reminder(con: sqlite3.Connection, note_id: int) -> None:
     else:
         return
     con.execute("UPDATE notes SET reminder_id = ? WHERE id = ?", (reminder_id or None, note_id))
+
+
+def sync_open_reminders(con: sqlite3.Connection, flat_id: int | None = None) -> None:
+    """Re-sync the open follow-ups of one flat, or of every flat, so their reminders carry current text and links."""
+    sql, args = "SELECT id FROM notes WHERE state = 'open'", ()
+    if flat_id is not None:
+        sql, args = sql + " AND flat_id = ?", (flat_id,)
+    for row in con.execute(sql, args).fetchall():
+        sync_reminder(con, row["id"])
 
 
 def media_urls(photo_dir: str) -> list[str]:
@@ -732,13 +842,14 @@ def refresh_nearby(flat_id: int) -> None:
 
     Network calls run outside db() so they hold no lock.
     """
-    with db() as con:
+    path = DB_PATH  # this flat's profile, even if the user switches while Google answers
+    with db(path) as con:
         flat = fetch_flat(con, flat_id)
     if flat["lat"] is None or flat["lng"] is None:
         raise HTTPException(422, "Set the flat's pin first.")
     rows, found = lookup_nearby(flat["lat"], flat["lng"])
     fetched_at = now()  # one stamp for the whole lookup, so its rows expire together
-    with db() as con:
+    with db(path) as con:
         # Saved even if the pin moved meanwhile: the places exist wherever the flat is. Out-of-range results are
         # kept too, they still belong on the map. A place two searches found keeps the later search's kind.
         con.executemany(
@@ -774,8 +885,19 @@ def group_nearby(rows) -> defaultdict:
 
 
 app = FastAPI(title="Flat tracker")
-# check_dir=False so importing this module (e.g. from the tests) doesn't need the data folder.
-app.mount("/photos", StaticFiles(directory=PHOTOS_DIR, check_dir=False), name="photos")
+
+
+@app.middleware("http")
+async def same_profile(request, call_next):
+    """Refuse calls from a tab still showing another profile, so a stale tab never edits a lead with the same id here.
+
+    The UI sends its profile as X-Profile, URL-encoded since a name may not be Latin-1. Calls without it pass.
+    """
+    sent = request.headers.get("x-profile")
+    if sent is not None and unquote(sent) != PROFILE:
+        return JSONResponse({"detail": f"This tab shows the {unquote(sent)} profile, but the app has switched to "
+                                       f"{PROFILE}. Reload the page."}, status_code=409)
+    return await call_next(request)
 
 
 @app.exception_handler(OSError)
@@ -790,6 +912,86 @@ def index():
     # no-cache: the browser re-checks on every load, so an update (or another checkout on this port) shows at once.
     # Without it Firefox may reuse a stale copy, which would also hide an updated import bookmark.
     return FileResponse(HERE / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/photos/{path:path}")
+def photo(path: str):
+    """A photo or video from the active profile's folder.
+
+    A route rather than a static mount, which would stay pinned to the folder it started with. no-cache because two
+    profiles can hold the same path, say ".../B-702 #1/a.jpg", and a cached copy would show the other profile's file.
+    """
+    file = (PHOTOS_DIR / path).resolve()
+    if PHOTOS_DIR.resolve() not in file.parents or not file.is_file():  # no "../" out of the photos folder
+        raise HTTPException(404, "Not found")
+    return FileResponse(file, headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/profiles")
+def list_profiles():
+    """Every profile and the active one, for the header's switcher."""
+    return {"active": PROFILE, "profiles": profile_names()}
+
+
+@app.post("/api/profiles/active")
+def switch_profile(body: ProfileIn):
+    """Switch to a profile, creating it if new. No restart: every request after this one reads the new profile."""
+    # Case-insensitive match, so "default" opens Default instead of a second folder that macOS would merge with it.
+    name = {p.casefold(): p for p in profile_names()}.get(body.name.casefold(), body.name)
+    use_profile(name)
+    return list_profiles()
+
+
+@app.patch("/api/profiles/{name}")
+def rename_profile(name: str, body: ProfileIn):
+    """Rename the active profile: its folder, its Reminders list, and the links in its open reminders.
+
+    Active only, because the links are rewritten through the active profile's database and list. Default keeps
+    its name: it's the profile the app falls back to, and it can't be deleted, so it can't be renamed away either.
+    """
+    new = body.name
+    if name == DEFAULT_PROFILE:
+        raise HTTPException(422, f"{DEFAULT_PROFILE} can't be renamed.")
+    if name != PROFILE:
+        raise HTTPException(409, f"Switch to {name} before renaming it.")
+    # A clash ignores case, as macOS does; renaming "rental" to "Rental" is the one case-only clash allowed.
+    if any(p != name and p.casefold() == new.casefold() for p in profile_names()):
+        raise HTTPException(409, f"There is already a profile called {new}.")
+    if new == name:
+        return list_profiles()
+    old_dir, new_dir = PROFILES_DIR / name, PROFILES_DIR / new
+    old_dir.rename(new_dir)
+    if REMINDERS_ON:
+        try:
+            call_reminders("rename-list", reminders_list(name), reminders_list(new))
+        except HTTPException:
+            new_dir.rename(old_dir)  # Reminders said no, so put the folder back and keep the old name
+            raise
+    use_profile(new)  # repoints the paths, the Reminders list and the active-profile file
+    try:
+        with db() as con:
+            sync_open_reminders(con)  # their links name the profile
+    except HTTPException as exc:
+        raise HTTPException(502, f"Renamed to {new}, but some reminders still link to {name}: {exc.detail}")
+    return list_profiles()
+
+
+@app.delete("/api/profiles/{name}", status_code=204)
+def delete_profile(name: str):
+    """Delete a profile with its leads, photos and whole Reminders list, done items included. Default can't go.
+
+    Reminders first, as in delete_flat, so a refusal keeps everything. Deleting the active profile switches to Default.
+    """
+    if name == DEFAULT_PROFILE:
+        raise HTTPException(422, f"{DEFAULT_PROFILE} can't be deleted.")
+    # Membership first: the name becomes a path below, and only real profile folders may reach rmtree.
+    if name not in profile_names():
+        raise HTTPException(404, "No such profile")
+    if REMINDERS_ON:
+        call_reminders("delete-list", reminders_list(name))
+    if name == PROFILE:
+        use_profile(DEFAULT_PROFILE)
+    shutil.rmtree(PROFILES_DIR / name)
 
 
 @app.get("/api/flats")
@@ -852,8 +1054,7 @@ def update_flat(flat_id: int, patch: FlatPatch):
             con.execute(f"UPDATE flats SET {sets} WHERE id = ?", [*fields.values(), flat_id])
             # Reminders before photos: a refused sync then rolls back with nothing moved on disk.
             if any(k in fields and fields[k] != old[k] for k in REMINDER_FIELDS):
-                for row in con.execute("SELECT id FROM notes WHERE flat_id = ? AND state = 'open'", (flat_id,)).fetchall():
-                    sync_reminder(con, row["id"])
+                sync_open_reminders(con, flat_id)
             sync_photo_dir(con, fetch_flat(con, flat_id))
         pin_moved = any(k in fields and fields[k] != old[k] for k in ("lat", "lng"))
         if pin_moved:  # the old rows describe the old spot, so they go with this edit
@@ -928,7 +1129,8 @@ def pull_reminders():
     """
     if REMINDERS_LIST is None:
         return {"done": 0, "moved": 0}
-    with db() as con:
+    path = DB_PATH  # note ids repeat across profiles, so a switch during the osascript call must not redirect the writes
+    with db(path) as con:
         rows = con.execute(
             "SELECT id, flat_id, due, reminder_id FROM notes WHERE state = 'open' AND reminder_id IS NOT NULL"
         ).fetchall()
@@ -939,7 +1141,7 @@ def pull_reminders():
     done = moved = 0
     changed = set()
     ts = now()
-    with db() as con:
+    with db(path) as con:
         for row in rows:
             got = remote.get(row["reminder_id"], {})
             if not got.get("exists"):
@@ -1007,6 +1209,6 @@ def resolve(link: str):
 
 
 if __name__ == "__main__":
-    init()
-    print(f"Data folder: {DATA_DIR}")
+    open_at_start()
+    print(f"Data folder: {DATA_DIR}, profile: {PROFILE}")
     uvicorn.run(app, host="127.0.0.1", port=PORT)  # localhost only, never the LAN

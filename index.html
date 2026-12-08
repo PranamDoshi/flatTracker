@@ -184,6 +184,7 @@
 <header>
   <nav><a href="#/">Flats</a><a href="#/follow-ups">Follow-ups</a><a href="#/map">Map</a></nav>
   <span class="spacer"></span>
+  <select id="profile" title="Profile: each has its own leads, photos and Reminders list"></select>
   <button id="import">Import listing</button>
   <button id="add">+ Add lead</button>
 </header>
@@ -336,10 +337,16 @@ let hideTimer = 0;                  // pending card close
 let viewerItems = [];               // file URLs of the gallery the viewer was opened from
 let viewerIndex = 0;                // which of them the viewer is showing
 let pendingPhotos = [];             // photo URLs of an imported listing; downloaded once Save creates the flat
+let profile = null;                 // the profile this tab shows, from /api/profiles; null until that answers
 
-/** Call the API with an optional JSON body; throw the server's error detail on failure. */
+/**
+ * Call the API with an optional JSON body; throw the server's error detail on failure.
+ * Sends this tab's profile, so a tab left open on another profile gets a 409 instead of editing the same id there.
+ * Encoded because header values must be Latin-1 and a profile name may not be.
+ */
 async function api(path, method = 'GET', body) {
-  const res = await fetch(path, {method, headers: {'Content-Type': 'application/json'}, body: body && JSON.stringify(body)});
+  const headers = {'Content-Type': 'application/json', ...(profile && {'X-Profile': encodeURIComponent(profile)})};
+  const res = await fetch(path, {method, headers, body: body && JSON.stringify(body)});
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail ?? res.statusText));
   return data;
@@ -1418,9 +1425,62 @@ importForm.addEventListener('submit', (e) => {
 });
 // A javascript: link is a bookmarklet once dragged to the bookmarks bar. Encoded, so the source's newlines survive.
 document.getElementById('bookmark').href = 'javascript:' + encodeURIComponent(`(${listingBookmark})(${JSON.stringify(location.origin)})`);
+const DEFAULT_PROFILE = 'Default';  // can't be renamed or deleted; keep in sync with DEFAULT_PROFILE in app.py
+const profileMenu = document.getElementById('profile');
+
+/**
+ * Start the page: fill the profile menu, then render. A reminder's link names its profile as ?profile=, so switch to
+ * that one first. The parameter comes off the address bar either way, so a later reload never switches back.
+ */
+async function start() {
+  const {active, profiles} = await api('/api/profiles');
+  profile = active;
+  // Values starting with ":" are actions; profile names can't start that way. Rename and Delete act on this tab's profile.
+  profileMenu.innerHTML = profiles.map((p) => `<option${p === profile ? ' selected' : ''}>${esc(p)}</option>`).join('')
+    + '<option value=":new">New profile…</option>'
+    + (profile === DEFAULT_PROFILE ? '' : '<option value=":rename">Rename profile…</option><option value=":delete">Delete profile…</option>');
+  const wanted = new URLSearchParams(location.search).get('profile');
+  if (wanted !== null) {
+    const known = profiles.includes(wanted);
+    // A profile that's gone leaves the flat id meaning some other lead here, so land on Flats instead.
+    history.replaceState(null, '', known ? `/${location.hash}` : '/#/');
+    if (!known) showNotice(`That link is for the ${wanted} profile, which no longer exists.`, true);
+    else if (wanted !== profile) return switchProfile(wanted, location.hash);
+  }
+  render();
+}
+
+/** Point the server at another profile, creating it if new, then reload on hash so nothing of the old one lingers. */
+async function switchProfile(name, hash = '#/') {  // '#/' by default: an open flat's id means another lead, or none, there
+  await api('/api/profiles/active', 'POST', {name});
+  location.hash = hash;
+  location.reload();
+}
+
+/** The profile menu: switch to the picked profile, or create, rename or delete one. Errors reach the alert handler. */
+profileMenu.onchange = async () => {
+  const pick = profileMenu.value;
+  profileMenu.value = profile;  // the menu keeps showing this tab's profile until a reload says otherwise
+  if (pick === ':rename') {
+    const name = prompt(`New name for the ${profile} profile:`, profile)?.trim();
+    if (!name || name === profile) return;
+    await api(`/api/profiles/${encodeURIComponent(profile)}`, 'PATCH', {name});
+    return location.reload();
+  }
+  if (pick === ':delete') {
+    const typed = prompt(`Delete the ${profile} profile? Its leads, photos and Reminders list go with it, and it can't be undone. Type ${profile} to confirm.`);
+    if (typed === null) return;
+    if (typed.trim() !== profile) return showNotice("The name didn't match, so nothing was deleted.", true);
+    await api(`/api/profiles/${encodeURIComponent(profile)}`, 'DELETE');
+    location.hash = '#/';
+    return location.reload();
+  }
+  const name = pick === ':new' ? prompt('New profile name (letters, digits, spaces, - and _):')?.trim() : pick;
+  if (name && name !== profile) await switchProfile(name);
+};
 window.addEventListener('hashchange', render);
 window.addEventListener('unhandledrejection', (e) => alert(e.reason?.message ?? e.reason));
-render();
+start();
 </script>
 </body>
 </html>
